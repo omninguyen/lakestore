@@ -1,0 +1,214 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+)
+
+// newTestServer starts a server whose GetObject is served by get, or by the
+// real handler if get is nil. The returned buffer holds the server's log; read
+// it only after closing the server.
+func newTestServer(t *testing.T, get handlerFunc) (*httptest.Server, *bytes.Buffer) {
+	t.Helper()
+	var log bytes.Buffer
+	s3a := NewS3ApiServer(slog.New(slog.NewTextHandler(&log, nil)))
+	if get != nil {
+		s3a.handlers[opGetObject] = get
+	}
+	srv := httptest.NewServer(s3a)
+	t.Cleanup(srv.Close)
+	return srv, &log
+}
+
+func checkS3Error(t *testing.T, resp *http.Response, want *s3Error, resource string) {
+	t.Helper()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got errorResponse
+	if err := xml.Unmarshal(body, &got); err != nil {
+		t.Fatalf("body %q: %v", body, err)
+	}
+	if resp.StatusCode != want.Status || got.Code != want.Code || got.Message != want.Message || got.Resource != resource {
+		t.Errorf("got status %d, %+v; want %d, %s, resource %q", resp.StatusCode, got, want.Status, want.Code, resource)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/xml" {
+		t.Errorf("Content-Type = %q", ct)
+	}
+	id := resp.Header.Get("x-amz-request-id")
+	if !regexp.MustCompile(`^[0-9A-F]{16}$`).MatchString(id) || got.RequestID != id {
+		t.Errorf("request ID: header %q, body %q", id, got.RequestID)
+	}
+}
+
+func get(t *testing.T, method, url string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+func TestErrorResponses(t *testing.T) {
+	srv, _ := newTestServer(t, nil)
+	checkS3Error(t, get(t, "GET", srv.URL+"/bkt/a//b"), errNotImplemented, "/bkt/a//b")
+	checkS3Error(t, get(t, "GET", srv.URL+"/bkt/k?acl"), errNotImplemented, "/bkt/k")
+	checkS3Error(t, get(t, "GET", srv.URL+"/Bad_Bucket/k"), errInvalidBucketName, "/Bad_Bucket/k")
+	checkS3Error(t, get(t, "GET", srv.URL+"/bkt/%3Cx%3E&y"), errNotImplemented, "/bkt/<x>&y")
+
+	resp := get(t, "HEAD", srv.URL+"/bkt/k")
+	if resp.StatusCode != http.StatusNotImplemented || resp.Header.Get("x-amz-request-id") == "" {
+		t.Errorf("HEAD: status %d, headers %v", resp.StatusCode, resp.Header)
+	}
+}
+
+func TestHandlerGetsRequest(t *testing.T) {
+	srv, log := newTestServer(t, func(w http.ResponseWriter, r *s3Request) error {
+		_, err := io.WriteString(w, r.Bucket+"|"+r.Key)
+		return err
+	})
+	resp := get(t, "GET", srv.URL+"/bkt/a//b?X-Amz-Signature=secret")
+	if body, _ := io.ReadAll(resp.Body); resp.StatusCode != 200 || string(body) != "bkt|a//b" {
+		t.Errorf("status %d, body %q", resp.StatusCode, body)
+	}
+	srv.Close()
+	for _, want := range []string{"op=GetObject", "status=200", "bytes=8", "path=/bkt/a//b", resp.Header.Get("x-amz-request-id")} {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("log lacks %q: %s", want, log)
+		}
+	}
+	if strings.Contains(log.String(), "secret") {
+		t.Errorf("log contains the signature: %s", log)
+	}
+}
+
+func TestHandlerFailsBeforeWriting(t *testing.T) {
+	for name, fail := range map[string]func() error{
+		"error": func() error { return errors.New("disk on fire") },
+		"panic": func() error { panic("disk on fire") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, log := newTestServer(t, func(w http.ResponseWriter, r *s3Request) error {
+				w.Header().Set("Content-Length", "1000000")
+				w.Header().Set("ETag", `"abc"`)
+				return fail()
+			})
+			resp := get(t, "GET", srv.URL+"/bkt/k")
+			if etag := resp.Header.Get("ETag"); etag != "" {
+				t.Errorf("error response has ETag %s", etag)
+			}
+			checkS3Error(t, resp, errInternalError, "/bkt/k")
+			srv.Close()
+			if !strings.Contains(log.String(), "disk on fire") {
+				t.Errorf("log lacks the cause: %s", log)
+			}
+		})
+	}
+}
+
+// A failure halfway through an object must reach the client as a broken
+// download, never as a complete response or as XML inside the data.
+func TestHandlerFailsAfterWriting(t *testing.T) {
+	for name, fail := range map[string]func() error{
+		"error":   func() error { return errors.New("disk on fire") },
+		"s3Error": func() error { return errInternalError },
+		"panic":   func() error { panic("disk on fire") },
+	} {
+		for _, contentLength := range []string{"", "1000"} {
+			t.Run(name+"/length="+contentLength, func(t *testing.T) {
+				srv, log := newTestServer(t, func(w http.ResponseWriter, r *s3Request) error {
+					if contentLength != "" {
+						w.Header().Set("Content-Length", contentLength)
+					}
+					io.WriteString(w, "partial")
+					http.NewResponseController(w).Flush()
+					return fail()
+				})
+				resp := get(t, "GET", srv.URL+"/bkt/k")
+				body, err := io.ReadAll(resp.Body)
+				if err == nil {
+					t.Error("client saw a complete response")
+				}
+				if string(body) != "partial" {
+					t.Errorf("body = %q", body)
+				}
+				srv.Close()
+				if !strings.Contains(log.String(), "aborted=true") {
+					t.Errorf("log: %s", log)
+				}
+			})
+		}
+	}
+}
+
+func TestServeFinishesRequestsOnShutdown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		io.WriteString(w, "done")
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+	go func() { served <- serve(ctx, slog.New(slog.DiscardHandler), ln, handler) }()
+
+	body := make(chan string, 1)
+	go func() {
+		resp, err := http.Get("http://" + ln.Addr().String())
+		if err != nil {
+			body <- err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		body <- string(b)
+	}()
+
+	<-started
+	cancel()
+	// Wait until the listener is closed, so shutdown is under way.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			break
+		}
+		c.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("still accepting connections after shutdown began")
+		}
+	}
+	select {
+	case err := <-served:
+		t.Fatalf("serve returned with a request in flight: %v", err)
+	default:
+	}
+	close(release)
+	if got := <-body; got != "done" {
+		t.Errorf("request in flight got %q", got)
+	}
+	if err := <-served; err != nil {
+		t.Errorf("serve: %v", err)
+	}
+}
