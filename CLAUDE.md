@@ -31,5 +31,5 @@ Checklist cho mọi công việc:
       ```bash
       git fetch origin main
       git switch -c <nhánh-pr> origin/main
-      git diff --binary origin/main...<nhánh-develop> -- . ':(exclude)*.md' ':(exclude)deploy' | git apply --index
+      git diff --binary origin/main <nhánh-develop> -- . ':(exclude)*.md' ':(exclude)deploy' | git apply --index
       ```
