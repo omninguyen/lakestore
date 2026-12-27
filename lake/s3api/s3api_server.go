@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"runtime/debug"
 	"time"
 
@@ -20,17 +21,38 @@ const (
 	shutdownTimeout   = 30 * time.Second
 )
 
-// run serves the S3 API on addr until ctx is cancelled, then lets requests in
-// flight finish.
-func run(ctx context.Context, log *slog.Logger, addr string) error {
-	ln, err := net.Listen("tcp", addr)
+type options struct {
+	addr       string
+	configPath string // identity file; empty turns authentication off
+	region     string
+}
+
+// run serves the S3 API until ctx is cancelled, then lets requests in flight
+// finish.
+func run(ctx context.Context, log *slog.Logger, opts options) error {
+	var iam *IdentityAccessManagement
+	if opts.configPath != "" {
+		var err error
+		if iam, err = loadIdentities(opts.configPath, opts.region); err != nil {
+			return fmt.Errorf("load identities: %w", err)
+		}
+		if info, err := os.Stat(opts.configPath); err == nil && info.Mode().Perm()&0o044 != 0 {
+			log.Warn("other users can read the secret keys in the identity file", "path", opts.configPath, "mode", info.Mode().Perm())
+		}
+	}
+
+	ln, err := net.Listen("tcp", opts.addr)
 	if err != nil {
 		return err
 	}
-	if tcp, ok := ln.Addr().(*net.TCPAddr); ok && !tcp.IP.IsLoopback() {
-		log.Warn("requests are not authenticated: anyone who can reach this address has access", "addr", ln.Addr().String())
+	if iam == nil {
+		if tcp, ok := ln.Addr().(*net.TCPAddr); !ok || !tcp.IP.IsLoopback() {
+			ln.Close()
+			return fmt.Errorf("refusing to serve on %s without authentication: set -config, or use a loopback address", ln.Addr())
+		}
+		log.Warn("authentication is off: set -config to turn it on")
 	}
-	return serve(ctx, log, ln, NewS3ApiServer(log).newRouter())
+	return serve(ctx, log, ln, NewS3ApiServer(log, iam).newRouter())
 }
 
 func serve(ctx context.Context, log *slog.Logger, ln net.Listener, handler http.Handler) error {
@@ -66,14 +88,16 @@ func serve(ctx context.Context, log *slog.Logger, ln net.Listener, handler http.
 // S3ApiServer holds what the S3 handlers share.
 type S3ApiServer struct {
 	log *slog.Logger
+	iam *IdentityAccessManagement // nil turns authentication off
 }
 
-func NewS3ApiServer(log *slog.Logger) *S3ApiServer {
-	return &S3ApiServer{log: log}
+func NewS3ApiServer(log *slog.Logger, iam *IdentityAccessManagement) *S3ApiServer {
+	return &S3ApiServer{log: log, iam: iam}
 }
 
 // handle turns h into the HTTP handler for a route: it gives the request an
-// ID, turns errors into S3 error responses, and writes the access log.
+// ID, authenticates it, turns errors into S3 error responses, and writes the
+// access log. Every route goes through here, so none can skip authentication.
 func (s3a *S3ApiServer) handle(op operation, h handlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		vars := mux.Vars(r)
@@ -108,11 +132,16 @@ func (s3a *S3ApiServer) serve(w http.ResponseWriter, r *s3Request, h handlerFunc
 		}
 	}
 
+	var identity string
+	if r.Identity != nil {
+		identity = r.Identity.Name
+	}
 	// The query string is left out because presigned URLs carry their
 	// signature in it.
 	s3a.log.Info("request",
 		"request_id", r.ID,
 		"remote", r.RemoteAddr,
+		"identity", identity,
 		"method", r.Method,
 		"path", r.URL.EscapedPath(),
 		"op", string(r.Op),
@@ -126,7 +155,7 @@ func (s3a *S3ApiServer) serve(w http.ResponseWriter, r *s3Request, h handlerFunc
 	}
 }
 
-// call validates the request and runs its handler. A panic in the handler is
+// call validates and authenticates the request and runs its handler. A panic is
 // logged and returned as an error.
 func (s3a *S3ApiServer) call(w http.ResponseWriter, r *s3Request, h handlerFunc) (err error) {
 	defer func() {
@@ -135,8 +164,11 @@ func (s3a *S3ApiServer) call(w http.ResponseWriter, r *s3Request, h handlerFunc)
 			err = errInternalError
 		}
 	}()
-	if r.Bucket != "" {
-		if err := r.validate(); err != nil {
+	if err := r.validate(); err != nil {
+		return err
+	}
+	if s3a.iam != nil {
+		if r.Identity, err = s3a.iam.authenticate(r.Request, time.Now()); err != nil {
 			return err
 		}
 	}

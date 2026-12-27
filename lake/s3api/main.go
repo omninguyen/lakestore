@@ -12,7 +12,10 @@ import (
 )
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:8333", "address to serve the S3 API on")
+	var opts options
+	flag.StringVar(&opts.addr, "addr", "127.0.0.1:8333", "address to serve the S3 API on")
+	flag.StringVar(&opts.configPath, "config", "", "path to the identity file; without it, requests are not authenticated and only loopback addresses are allowed")
+	flag.StringVar(&opts.region, "region", "us-east-1", "region that clients must sign requests for")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -23,7 +26,7 @@ func main() {
 	// signal stops the process without waiting for requests to finish.
 	context.AfterFunc(ctx, stop)
 
-	if err := run(ctx, log, *addr); err != nil {
+	if err := run(ctx, log, opts); err != nil {
 		log.Error("s3api stopped", "error", err)
 		os.Exit(1)
 	}
