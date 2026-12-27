@@ -24,6 +24,8 @@ var (
 	errInvalidBucketName = &s3Error{"InvalidBucketName", "The specified bucket is not valid.", http.StatusBadRequest}
 	errInvalidURI        = &s3Error{"InvalidURI", "Couldn't parse the specified URI.", http.StatusBadRequest}
 	errKeyTooLong        = &s3Error{"KeyTooLongError", "Your key is too long.", http.StatusBadRequest}
+	errNoSuchBucket      = &s3Error{"NoSuchBucket", "The specified bucket does not exist.", http.StatusNotFound}
+	errNoSuchKey         = &s3Error{"NoSuchKey", "The specified key does not exist.", http.StatusNotFound}
 	errNotImplemented    = &s3Error{"NotImplemented", "A header you provided implies functionality that is not implemented.", http.StatusNotImplemented}
 )
 
