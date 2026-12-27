@@ -1,0 +1,52 @@
+name: "go: vet and test"
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: lake/s3api
+
+jobs:
+  vet:
+    name: Go Vet
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: lake/s3api/go.mod
+          cache-dependency-path: lake/s3api/go.sum
+      - name: Check formatting
+        run: diff -u /dev/null <(gofmt -d .)
+      - name: Check go.mod
+        run: go mod tidy -diff
+      - name: Go Vet
+        run: go vet ./...
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: lake/s3api/go.mod
+          cache-dependency-path: lake/s3api/go.sum
+      - name: Test
+        run: go test -race -v ./...
