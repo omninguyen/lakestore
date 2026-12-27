@@ -23,12 +23,13 @@ Checklist cho mọi công việc:
       git config author.name "Nguyễn Lộc Phúc"
       git config author.email "112325531+omninguyen@users.noreply.github.com"
       ```
-- [ ] Không đưa file `.md` vào nhánh `main` cho tới khi người dùng cho phép.
+- [ ] Không đưa file `.md` vào nhánh `main` cho tới khi người dùng cho phép. Không đưa
+      `deploy/` vào `main`, vì chỉ dùng để dev và test.
       Không merge thẳng nhánh develop vào `main`. Khi mở pull request, tạo nhánh
-      riêng từ `main` chỉ chứa thay đổi không phải `.md`:
+      riêng từ `main` không chứa hai phần này:
 
       ```bash
       git fetch origin main
       git switch -c <nhánh-pr> origin/main
-      git diff --binary origin/main...<nhánh-develop> -- . ':(exclude)*.md' | git apply --index
+      git diff --binary origin/main...<nhánh-develop> -- . ':(exclude)*.md' ':(exclude)deploy' | git apply --index
       ```
