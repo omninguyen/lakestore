@@ -15,12 +15,13 @@ Checklist cho mọi công việc:
       push thẳng lên `main`.
 - [ ] Tiêu đề PR, mô tả PR và commit message ngắn gọn, súc tích. Tiêu đề PR và commit
       message có tiền tố module, ví dụ `s3api: add GetObject routing`.
-- [ ] Claude là tác giả chính của commit, người dùng là đồng tác giả. Không để link
-      session trong commit message và mô tả PR. Dùng địa chỉ noreply của GitHub,
-      không dùng email thật:
+- [ ] Người dùng là tác giả chính của commit, Claude là đồng tác giả
+      (`Co-Authored-By`). Không để link session trong commit message và mô tả PR.
+      Dùng địa chỉ noreply của GitHub, không dùng email thật:
 
-      ```text
-      Co-Authored-By: Nguyễn Lộc Phúc <112325531+omninguyen@users.noreply.github.com>
+      ```bash
+      git config author.name "Nguyễn Lộc Phúc"
+      git config author.email "112325531+omninguyen@users.noreply.github.com"
       ```
 - [ ] Không đưa file `.md` vào nhánh `main` cho tới khi người dùng cho phép. Không đưa
       `deploy/` vào `main`, vì chỉ dùng để dev và test.
