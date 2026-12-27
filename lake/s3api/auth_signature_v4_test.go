@@ -58,7 +58,7 @@ func TestAuthenticateAWSExamples(t *testing.T) {
 
 // The AWS SDK signs requests for keys that are easy to encode differently.
 func TestAuthenticateSDK(t *testing.T) {
-	s3a := NewS3ApiServer(slog.New(slog.DiscardHandler), testIAM(t))
+	s3a := &S3ApiServer{log: slog.New(slog.DiscardHandler), iam: testIAM(t)}
 	router := s3a.newRouter()
 	router.Get(string(opGetObject)).Handler(s3a.handle(opGetObject, func(w http.ResponseWriter, r *s3Request) error {
 		_, err := io.WriteString(w, r.Identity.Name+"|"+r.Key)

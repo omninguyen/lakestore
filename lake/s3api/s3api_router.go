@@ -13,7 +13,10 @@ import (
 // operation is the name of an S3 API operation, as in the AWS API reference.
 type operation string
 
-const opGetObject operation = "GetObject"
+const (
+	opGetObject  operation = "GetObject"
+	opHeadObject operation = "HeadObject"
+)
 
 // s3Request is an HTTP request together with what the router found out about
 // it. Handlers use Bucket and Key rather than parsing the URL again.
@@ -31,12 +34,12 @@ type s3Request struct {
 // closed.
 type handlerFunc func(w http.ResponseWriter, r *s3Request) error
 
-// getObjectOtherQueries are the query parameters that make a GET on an object
-// something other than reading its current content: a different operation
+// readObjectOtherQueries are the query parameters that make a GET or HEAD on an
+// object something other than reading its current content: a different operation
 // (GetObjectAcl, ListParts, ...), or a version or part of the object. They are
-// refused, because ignoring them would return the wrong data. GetObject
-// ignores any other parameter it does not know.
-var getObjectOtherQueries = []string{
+// refused, because ignoring them would return the wrong data. Any other
+// parameter that is not known is ignored.
+var readObjectOtherQueries = []string{
 	"acl",
 	"annotation",
 	"attributes",
@@ -66,11 +69,13 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 	router.MethodNotAllowedHandler = notImplemented
 
 	bucket := router.PathPrefix("/{bucket}").Subrouter()
-	for _, name := range getObjectOtherQueries {
-		bucket.Methods(http.MethodGet).Path(objectPath).Queries(name, "").Handler(notImplemented)
+	for _, name := range readObjectOtherQueries {
+		bucket.Methods(http.MethodGet, http.MethodHead).Path(objectPath).Queries(name, "").Handler(notImplemented)
 	}
 	bucket.Methods(http.MethodGet).Path(objectPath).Name(string(opGetObject)).
 		Handler(s3a.handle(opGetObject, s3a.GetObjectHandler))
+	bucket.Methods(http.MethodHead).Path(objectPath).Name(string(opHeadObject)).
+		Handler(s3a.handle(opHeadObject, s3a.HeadObjectHandler))
 	return router
 }
 

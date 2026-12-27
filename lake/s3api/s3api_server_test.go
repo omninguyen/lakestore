@@ -20,24 +20,18 @@ import (
 
 // newTestRouter returns the router with GetObject served by get.
 func newTestRouter(log *slog.Logger, get handlerFunc) http.Handler {
-	s3a := NewS3ApiServer(log, nil)
+	s3a := &S3ApiServer{log: log}
 	router := s3a.newRouter()
 	router.Get(string(opGetObject)).Handler(s3a.handle(opGetObject, get))
 	return router
 }
 
-// newTestServer starts a server whose GetObject is served by get, or by the
-// real handler if get is nil. The returned buffer holds the server's log; read
-// it only after closing the server.
+// newTestServer starts a server whose GetObject is served by get. The returned
+// buffer holds the server's log; read it only after closing the server.
 func newTestServer(t *testing.T, get handlerFunc) (*httptest.Server, *bytes.Buffer) {
 	t.Helper()
 	var log bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&log, nil))
-	var router http.Handler = NewS3ApiServer(logger, nil).newRouter()
-	if get != nil {
-		router = newTestRouter(logger, get)
-	}
-	srv := httptest.NewServer(router)
+	srv := httptest.NewServer(newTestRouter(slog.New(slog.NewTextHandler(&log, nil)), get))
 	t.Cleanup(srv.Close)
 	return srv, &log
 }
@@ -79,13 +73,13 @@ func get(t *testing.T, method, url string) *http.Response {
 }
 
 func TestErrorResponses(t *testing.T) {
-	srv, _ := newTestServer(t, nil)
-	checkS3Error(t, get(t, "GET", srv.URL+"/bkt/a//b"), errNotImplemented, "/bkt/a//b")
+	srv, _ := newTestServer(t, func(http.ResponseWriter, *s3Request) error { return errNoSuchKey })
+	checkS3Error(t, get(t, "GET", srv.URL+"/bkt/a//b"), errNoSuchKey, "/bkt/a//b")
 	checkS3Error(t, get(t, "GET", srv.URL+"/bkt/k?acl"), errNotImplemented, "/bkt/k")
 	checkS3Error(t, get(t, "GET", srv.URL+"/Bad_Bucket/k"), errInvalidBucketName, "/Bad_Bucket/k")
-	checkS3Error(t, get(t, "GET", srv.URL+"/bkt/%3Cx%3E&y"), errNotImplemented, "/bkt/<x>&y")
+	checkS3Error(t, get(t, "GET", srv.URL+"/bkt/%3Cx%3E&y"), errNoSuchKey, "/bkt/<x>&y")
 
-	resp := get(t, "HEAD", srv.URL+"/bkt/k")
+	resp := get(t, "HEAD", srv.URL+"/bkt/k?acl")
 	if resp.StatusCode != http.StatusNotImplemented || resp.Header.Get("x-amz-request-id") == "" {
 		t.Errorf("HEAD: status %d, headers %v", resp.StatusCode, resp.Header)
 	}
@@ -227,12 +221,13 @@ func TestServeFinishesRequestsOnShutdown(t *testing.T) {
 // Every route must require authentication, those of other operations included.
 func TestAllRoutesAuthenticate(t *testing.T) {
 	var log bytes.Buffer
-	router := NewS3ApiServer(slog.New(slog.NewTextHandler(&log, nil)), testIAM(t)).newRouter()
-	for _, method := range []string{"GET", "PUT", "POST", "DELETE", "OPTIONS", "PATCH"} {
+	router := (&S3ApiServer{log: slog.New(slog.NewTextHandler(&log, nil)), iam: testIAM(t)}).newRouter()
+	for _, method := range []string{"GET", "HEAD", "PUT", "POST", "DELETE", "OPTIONS", "PATCH"} {
 		for _, uri := range []string{"/", "/bkt", "/bkt/", "/bkt/k", "/bkt/k?acl", "/bkt/k?versionId=v", "//k"} {
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, httptest.NewRequest(method, uri, nil))
-			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "<Code>AccessDenied</Code>") {
+			denied := method == "HEAD" || strings.Contains(w.Body.String(), "<Code>AccessDenied</Code>")
+			if w.Code != http.StatusForbidden || !denied {
 				t.Errorf("%s %s without credentials: status %d, %s", method, uri, w.Code, w.Body)
 			}
 		}
@@ -259,6 +254,7 @@ func TestRunNeedsAuthenticationOutsideLoopback(t *testing.T) {
 		{Options{Addr: "0.0.0.0:0", ConfigPath: config}, ""},
 		{Options{Addr: "127.0.0.1:0", ConfigPath: config + ".missing"}, "load identities"},
 	} {
+		tt.opts.MetadataDir = t.TempDir()
 		err := Run(stopped, slog.New(slog.DiscardHandler), tt.opts)
 		if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
 			t.Errorf("Run(%+v) = %v, want %q", tt.opts, err, tt.want)

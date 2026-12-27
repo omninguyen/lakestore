@@ -1,2 +1,3 @@
 # Holds secret keys.
 /identities.json
+/metadata/

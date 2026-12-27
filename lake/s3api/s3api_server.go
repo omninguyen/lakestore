@@ -24,9 +24,11 @@ const (
 )
 
 type Options struct {
-	Addr       string // address to listen on
-	ConfigPath string // identity file; empty turns authentication off
-	Region     string // region that clients must sign requests for
+	Addr        string // address to listen on
+	ConfigPath  string // identity file; empty turns authentication off
+	Region      string // region that clients must sign requests for
+	MetadataDir string // where the metadata store keeps its files
+	Master      string // host:port of the SeaweedFS master
 }
 
 // Run serves the S3 API until ctx is cancelled, then lets requests in flight
@@ -54,7 +56,14 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 		}
 		log.Warn("authentication is off: use an identity file to turn it on")
 	}
-	return serve(ctx, log, ln, NewS3ApiServer(log, iam).newRouter())
+	store, err := OpenMetadataStore(opts.MetadataDir)
+	if err != nil {
+		ln.Close()
+		return err
+	}
+	defer store.Close()
+	s3a := &S3ApiServer{log: log, iam: iam, metadata: store, volumes: newVolumeClient(opts.Master)}
+	return serve(ctx, log, ln, s3a.newRouter())
 }
 
 func serve(ctx context.Context, log *slog.Logger, ln net.Listener, handler http.Handler) error {
@@ -89,12 +98,10 @@ func serve(ctx context.Context, log *slog.Logger, ln net.Listener, handler http.
 
 // S3ApiServer holds what the S3 handlers share.
 type S3ApiServer struct {
-	log *slog.Logger
-	iam *IdentityAccessManagement // nil turns authentication off
-}
-
-func NewS3ApiServer(log *slog.Logger, iam *IdentityAccessManagement) *S3ApiServer {
-	return &S3ApiServer{log: log, iam: iam}
+	log      *slog.Logger
+	iam      *IdentityAccessManagement // nil turns authentication off
+	metadata *MetadataStore
+	volumes  *volumeClient
 }
 
 // handle turns h into the HTTP handler for a route: it gives the request an
@@ -122,9 +129,13 @@ func (s3a *S3ApiServer) serve(w http.ResponseWriter, r *s3Request, h handlerFunc
 	aborted := false
 	if err != nil {
 		var apiErr *s3Error
-		if !errors.As(err, &apiErr) {
-			s3a.log.Error("request failed", "request_id", r.ID, "error", err)
+		known := errors.As(err, &apiErr)
+		if !known {
 			apiErr = errInternalError
+		}
+		// Log what the client is not told, unless the client is gone.
+		if (!known || err != error(apiErr)) && r.Context().Err() == nil {
+			s3a.log.Error("request failed", "request_id", r.ID, "error", err)
 		}
 		// Once part of an object is sent, an XML error would be taken for
 		// object data. Dropping the connection is how the client finds out.

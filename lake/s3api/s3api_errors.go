@@ -20,13 +20,17 @@ func (e *s3Error) Error() string { return e.Code + ": " + e.Message }
 // messages unless there is something more specific to say:
 // https://docs.aws.amazon.com/AmazonS3/latest/API/API_Error.html
 var (
-	errInternalError     = &s3Error{"InternalError", "We encountered an internal error. Please try again.", http.StatusInternalServerError}
-	errInvalidBucketName = &s3Error{"InvalidBucketName", "The specified bucket is not valid.", http.StatusBadRequest}
-	errInvalidURI        = &s3Error{"InvalidURI", "Couldn't parse the specified URI.", http.StatusBadRequest}
-	errKeyTooLong        = &s3Error{"KeyTooLongError", "Your key is too long.", http.StatusBadRequest}
-	errNoSuchBucket      = &s3Error{"NoSuchBucket", "The specified bucket does not exist.", http.StatusNotFound}
-	errNoSuchKey         = &s3Error{"NoSuchKey", "The specified key does not exist.", http.StatusNotFound}
-	errNotImplemented    = &s3Error{"NotImplemented", "A header you provided implies functionality that is not implemented.", http.StatusNotImplemented}
+	errInternalError      = &s3Error{"InternalError", "We encountered an internal error. Please try again.", http.StatusInternalServerError}
+	errInvalidBucketName  = &s3Error{"InvalidBucketName", "The specified bucket is not valid.", http.StatusBadRequest}
+	errInvalidURI         = &s3Error{"InvalidURI", "Couldn't parse the specified URI.", http.StatusBadRequest}
+	errInvalidRange       = &s3Error{"InvalidRange", "The requested range cannot be satisfied.", http.StatusRequestedRangeNotSatisfiable}
+	errKeyTooLong         = &s3Error{"KeyTooLongError", "Your key is too long.", http.StatusBadRequest}
+	errNoSuchBucket       = &s3Error{"NoSuchBucket", "The specified bucket does not exist.", http.StatusNotFound}
+	errNoSuchKey          = &s3Error{"NoSuchKey", "The specified key does not exist.", http.StatusNotFound}
+	errNotImplemented     = &s3Error{"NotImplemented", "A header you provided implies functionality that is not implemented.", http.StatusNotImplemented}
+	errPreconditionFailed = &s3Error{"PreconditionFailed", "At least one of the preconditions you specified did not hold.", http.StatusPreconditionFailed}
+	errServiceUnavailable = &s3Error{"ServiceUnavailable", "Service is unable to handle request.", http.StatusServiceUnavailable}
+	errSlowDown           = &s3Error{"SlowDown", "Reduce your request rate.", http.StatusServiceUnavailable}
 )
 
 // Authentication errors.
@@ -68,9 +72,10 @@ type errorResponse struct {
 }
 
 func writeError(w http.ResponseWriter, r *s3Request, e *s3Error) {
-	// Drop headers a handler set for the object it meant to send.
+	// Drop headers a handler set for the object it meant to send. It sets
+	// Content-Range for an error only: it says how large the object is.
 	h := w.Header()
-	for _, name := range []string{"Accept-Ranges", "Cache-Control", "Content-Disposition", "Content-Encoding", "Content-Language", "Content-Length", "Content-Range", "Content-Type", "ETag", "Expires", "Last-Modified"} {
+	for _, name := range []string{"Accept-Ranges", "Cache-Control", "Content-Disposition", "Content-Encoding", "Content-Language", "Content-Length", "Content-Type", "ETag", "Expires", "Last-Modified"} {
 		h.Del(name)
 	}
 	if r.Method == http.MethodHead { // errors to HEAD have no body
