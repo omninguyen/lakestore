@@ -11,9 +11,13 @@ Checklist cho mọi công việc:
       những phần SeaweedFS phải xử lý thêm để hỗ trợ file system (filer, chuẩn hóa
       key như gộp `a//b` thành `a/b`, thư mục, mount...). Chỗ nào SeaweedFS khác tài
       liệu AWS thì theo AWS.
+- [ ] Đưa code lên `main` luôn qua pull request (`main` có bật bảo vệ), không tự ý
+      push thẳng lên `main`.
+- [ ] Tiêu đề PR, mô tả PR và commit message ngắn gọn, súc tích. Tiêu đề PR và commit
+      message có tiền tố module, ví dụ `s3api: add GetObject routing`.
 - [ ] Không đưa file `.md` vào nhánh `main` cho tới khi người dùng cho phép.
-      Không merge thẳng nhánh develop vào `main`. Khi người dùng yêu cầu mở pull
-      request, tạo nhánh riêng từ `main` chỉ chứa thay đổi không phải `.md`:
+      Không merge thẳng nhánh develop vào `main`. Khi mở pull request, tạo nhánh
+      riêng từ `main` chỉ chứa thay đổi không phải `.md`:
 
       ```bash
       git fetch origin main
