@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -18,7 +20,7 @@ import (
 
 // newTestRouter returns the router with GetObject served by get.
 func newTestRouter(log *slog.Logger, get handlerFunc) http.Handler {
-	s3a := NewS3ApiServer(log)
+	s3a := NewS3ApiServer(log, nil)
 	router := s3a.newRouter()
 	router.Get(string(opGetObject)).Handler(s3a.handle(opGetObject, get))
 	return router
@@ -31,7 +33,7 @@ func newTestServer(t *testing.T, get handlerFunc) (*httptest.Server, *bytes.Buff
 	t.Helper()
 	var log bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&log, nil))
-	var router http.Handler = NewS3ApiServer(logger).newRouter()
+	var router http.Handler = NewS3ApiServer(logger, nil).newRouter()
 	if get != nil {
 		router = newTestRouter(logger, get)
 	}
@@ -219,5 +221,47 @@ func TestServeFinishesRequestsOnShutdown(t *testing.T) {
 	}
 	if err := <-served; err != nil {
 		t.Errorf("serve: %v", err)
+	}
+}
+
+// Every route must require authentication, those of other operations included.
+func TestAllRoutesAuthenticate(t *testing.T) {
+	var log bytes.Buffer
+	router := NewS3ApiServer(slog.New(slog.NewTextHandler(&log, nil)), testIAM(t)).newRouter()
+	for _, method := range []string{"GET", "PUT", "POST", "DELETE", "OPTIONS", "PATCH"} {
+		for _, uri := range []string{"/", "/bkt", "/bkt/", "/bkt/k", "/bkt/k?acl", "/bkt/k?versionId=v", "//k"} {
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(method, uri, nil))
+			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "<Code>AccessDenied</Code>") {
+				t.Errorf("%s %s without credentials: status %d, %s", method, uri, w.Code, w.Body)
+			}
+		}
+	}
+	if !strings.Contains(log.String(), `identity=""`) {
+		t.Errorf("log: %s", log.String())
+	}
+}
+
+func TestRunNeedsAuthenticationOutsideLoopback(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "identities.json")
+	if err := os.WriteFile(config, []byte(`{"identities": [{"name": "alice", "credentials": [{"accessKey": "A", "secretKey": "hush"}]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stopped, cancel := context.WithCancel(t.Context())
+	cancel() // Run stops as soon as it is serving
+	for _, tt := range []struct {
+		opts Options
+		want string // empty if Run must succeed
+	}{
+		{Options{Addr: "127.0.0.1:0"}, ""},
+		{Options{Addr: "0.0.0.0:0"}, "without authentication"},
+		{Options{Addr: ":0"}, "without authentication"},
+		{Options{Addr: "0.0.0.0:0", ConfigPath: config}, ""},
+		{Options{Addr: "127.0.0.1:0", ConfigPath: config + ".missing"}, "load identities"},
+	} {
+		err := Run(stopped, slog.New(slog.DiscardHandler), tt.opts)
+		if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
+			t.Errorf("Run(%+v) = %v, want %q", tt.opts, err, tt.want)
+		}
 	}
 }

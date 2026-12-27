@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"strconv"
 )
@@ -15,7 +16,8 @@ type s3Error struct {
 
 func (e *s3Error) Error() string { return e.Code + ": " + e.Message }
 
-// Codes, messages and statuses are those of the S3 API reference:
+// Codes and statuses are those of the S3 API reference, and so are the
+// messages unless there is something more specific to say:
 // https://docs.aws.amazon.com/AmazonS3/latest/API/API_Error.html
 var (
 	errInternalError     = &s3Error{"InternalError", "We encountered an internal error. Please try again.", http.StatusInternalServerError}
@@ -24,6 +26,35 @@ var (
 	errKeyTooLong        = &s3Error{"KeyTooLongError", "Your key is too long.", http.StatusBadRequest}
 	errNotImplemented    = &s3Error{"NotImplemented", "A header you provided implies functionality that is not implemented.", http.StatusNotImplemented}
 )
+
+// Authentication errors.
+var (
+	errAccessDenied                 = &s3Error{"AccessDenied", "Access Denied", http.StatusForbidden}
+	errRequestExpired               = &s3Error{"AccessDenied", "Request has expired", http.StatusForbidden}
+	errHeadersNotSigned             = &s3Error{"AccessDenied", "There were headers present in the request which were not signed", http.StatusForbidden}
+	errInvalidAccessKeyID           = &s3Error{"InvalidAccessKeyId", "The AWS access key ID you provided does not exist in our records.", http.StatusForbidden}
+	errSignatureDoesNotMatch        = &s3Error{"SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided. Check your AWS secret access key and signing method.", http.StatusForbidden}
+	errRequestTimeTooSkewed         = &s3Error{"RequestTimeTooSkewed", "The difference between the request time and the server's time is too large.", http.StatusForbidden}
+	errAuthorizationHeaderMalformed = &s3Error{"AuthorizationHeaderMalformed", "The authorization header you provided is invalid.", http.StatusBadRequest}
+	errMissingSecurityHeader        = &s3Error{"MissingSecurityHeader", "Your request is missing a required header: x-amz-content-sha256", http.StatusBadRequest}
+	errMissingDate                  = &s3Error{"MissingSecurityHeader", "Your request is missing a required header: a valid x-amz-date or date", http.StatusBadRequest}
+	errInvalidToken                 = &s3Error{"InvalidToken", "The provided token is malformed or otherwise invalid.", http.StatusBadRequest}
+	errUnsupportedAuth              = &s3Error{"InvalidRequest", "Please use AWS4-HMAC-SHA256.", http.StatusBadRequest}
+	errMultipleAuth                 = &s3Error{"InvalidArgument", "Only one auth mechanism allowed", http.StatusBadRequest}
+
+	// Not in the list of the API reference; SeaweedFS uses it too.
+	errAuthorizationQueryParameters = &s3Error{"AuthorizationQueryParametersError", "The X-Amz-Algorithm, X-Amz-Credential, X-Amz-Date, X-Amz-Expires, X-Amz-SignedHeaders and X-Amz-Signature parameters must all be present and valid, and X-Amz-Expires must be from 1 to 604800 seconds.", http.StatusBadRequest}
+)
+
+// wrongRegion says which region to sign for, as that is easy to get wrong.
+func wrongRegion(presigned bool, got, want string) *s3Error {
+	e := *errAuthorizationHeaderMalformed
+	if presigned {
+		e = *errAuthorizationQueryParameters
+	}
+	e.Message = fmt.Sprintf("The credential is for region %q; expecting %q", got, want)
+	return &e
+}
 
 // errorResponse is the body of an S3 error response.
 type errorResponse struct {

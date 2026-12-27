@@ -19,10 +19,11 @@ const opGetObject operation = "GetObject"
 // it. Handlers use Bucket and Key rather than parsing the URL again.
 type s3Request struct {
 	*http.Request
-	ID     string
-	Op     operation // empty if the operation is not implemented
-	Bucket string    // empty if no route matched
-	Key    string
+	ID       string
+	Op       operation // empty if the operation is not implemented
+	Bucket   string    // empty if no route matched
+	Key      string
+	Identity *Identity // nil if authentication is off
 }
 
 // handlerFunc serves one S3 operation. If it returns an error before writing
@@ -75,10 +76,13 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 
 // validate checks the parts of the URL that the route patterns do not.
 func (r *s3Request) validate() error {
-	// Handlers read the query with URL.Query, which silently drops parameters
-	// it cannot parse.
+	// Authentication and handlers read the query with URL.Query, which
+	// silently drops parameters it cannot parse.
 	if _, err := url.ParseQuery(r.URL.RawQuery); err != nil {
 		return errInvalidURI
+	}
+	if r.Bucket == "" {
+		return nil
 	}
 	if !validBucketName(r.Bucket) {
 		return errInvalidBucketName
