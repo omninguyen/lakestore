@@ -1,4 +1,4 @@
-package main
+package s3api
 
 import (
 	"bytes"
@@ -248,20 +248,20 @@ func TestRunNeedsAuthenticationOutsideLoopback(t *testing.T) {
 		t.Fatal(err)
 	}
 	stopped, cancel := context.WithCancel(t.Context())
-	cancel() // run stops as soon as it is serving
+	cancel() // Run stops as soon as it is serving
 	for _, tt := range []struct {
-		opts options
-		want string // empty if run must succeed
+		opts Options
+		want string // empty if Run must succeed
 	}{
-		{options{addr: "127.0.0.1:0"}, ""},
-		{options{addr: "0.0.0.0:0"}, "without authentication"},
-		{options{addr: ":0"}, "without authentication"},
-		{options{addr: "0.0.0.0:0", configPath: config}, ""},
-		{options{addr: "127.0.0.1:0", configPath: config + ".missing"}, "load identities"},
+		{Options{Addr: "127.0.0.1:0"}, ""},
+		{Options{Addr: "0.0.0.0:0"}, "without authentication"},
+		{Options{Addr: ":0"}, "without authentication"},
+		{Options{Addr: "0.0.0.0:0", ConfigPath: config}, ""},
+		{Options{Addr: "127.0.0.1:0", ConfigPath: config + ".missing"}, "load identities"},
 	} {
-		err := run(stopped, slog.New(slog.DiscardHandler), tt.opts)
+		err := Run(stopped, slog.New(slog.DiscardHandler), tt.opts)
 		if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
-			t.Errorf("run(%+v) = %v, want %q", tt.opts, err, tt.want)
+			t.Errorf("Run(%+v) = %v, want %q", tt.opts, err, tt.want)
 		}
 	}
 }

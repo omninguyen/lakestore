@@ -1,4 +1,6 @@
-package main
+// Package s3api is the S3 gateway: it speaks the S3 REST API to clients and
+// acts as the control plane in front of the storage servers.
+package s3api
 
 import (
 	"context"
@@ -21,36 +23,36 @@ const (
 	shutdownTimeout   = 30 * time.Second
 )
 
-type options struct {
-	addr       string
-	configPath string // identity file; empty turns authentication off
-	region     string
+type Options struct {
+	Addr       string // address to listen on
+	ConfigPath string // identity file; empty turns authentication off
+	Region     string // region that clients must sign requests for
 }
 
-// run serves the S3 API until ctx is cancelled, then lets requests in flight
+// Run serves the S3 API until ctx is cancelled, then lets requests in flight
 // finish.
-func run(ctx context.Context, log *slog.Logger, opts options) error {
+func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 	var iam *IdentityAccessManagement
-	if opts.configPath != "" {
+	if opts.ConfigPath != "" {
 		var err error
-		if iam, err = loadIdentities(opts.configPath, opts.region); err != nil {
+		if iam, err = loadIdentities(opts.ConfigPath, opts.Region); err != nil {
 			return fmt.Errorf("load identities: %w", err)
 		}
-		if info, err := os.Stat(opts.configPath); err == nil && info.Mode().Perm()&0o044 != 0 {
-			log.Warn("other users can read the secret keys in the identity file", "path", opts.configPath, "mode", info.Mode().Perm())
+		if info, err := os.Stat(opts.ConfigPath); err == nil && info.Mode().Perm()&0o044 != 0 {
+			log.Warn("other users can read the secret keys in the identity file", "path", opts.ConfigPath, "mode", info.Mode().Perm())
 		}
 	}
 
-	ln, err := net.Listen("tcp", opts.addr)
+	ln, err := net.Listen("tcp", opts.Addr)
 	if err != nil {
 		return err
 	}
 	if iam == nil {
 		if tcp, ok := ln.Addr().(*net.TCPAddr); !ok || !tcp.IP.IsLoopback() {
 			ln.Close()
-			return fmt.Errorf("refusing to serve on %s without authentication: set -config, or use a loopback address", ln.Addr())
+			return fmt.Errorf("refusing to serve on %s without authentication: use an identity file or a loopback address", ln.Addr())
 		}
-		log.Warn("authentication is off: set -config to turn it on")
+		log.Warn("authentication is off: use an identity file to turn it on")
 	}
 	return serve(ctx, log, ln, NewS3ApiServer(log, iam).newRouter())
 }

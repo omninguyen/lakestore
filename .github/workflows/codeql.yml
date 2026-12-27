@@ -22,8 +22,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: lake/s3api/go.mod
-          cache-dependency-path: lake/s3api/go.sum
+          go-version-file: go.mod
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:

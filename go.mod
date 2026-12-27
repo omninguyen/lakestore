@@ -1,4 +1,4 @@
-module github.com/omninguyen/lakestore/lake/s3api
+module github.com/omninguyen/lakestore
 
 go 1.26
 
