@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"runtime/debug"
 	"time"
+
+	"github.com/gorilla/mux"
 )
 
 const (
@@ -28,7 +30,7 @@ func run(ctx context.Context, log *slog.Logger, addr string) error {
 	if tcp, ok := ln.Addr().(*net.TCPAddr); ok && !tcp.IP.IsLoopback() {
 		log.Warn("requests are not authenticated: anyone who can reach this address has access", "addr", ln.Addr().String())
 	}
-	return serve(ctx, log, ln, NewS3ApiServer(log))
+	return serve(ctx, log, ln, NewS3ApiServer(log).newRouter())
 }
 
 func serve(ctx context.Context, log *slog.Logger, ln net.Listener, handler http.Handler) error {
@@ -61,52 +63,59 @@ func serve(ctx context.Context, log *slog.Logger, ln net.Listener, handler http.
 	return nil
 }
 
-// S3ApiServer is the HTTP handler for the S3 API.
+// S3ApiServer holds what the S3 handlers share.
 type S3ApiServer struct {
-	log      *slog.Logger
-	handlers map[operation]handlerFunc
+	log *slog.Logger
 }
 
 func NewS3ApiServer(log *slog.Logger) *S3ApiServer {
-	s3a := &S3ApiServer{log: log}
-	s3a.handlers = map[operation]handlerFunc{
-		opGetObject: s3a.GetObjectHandler,
-	}
-	return s3a
+	return &S3ApiServer{log: log}
 }
 
-// ServeHTTP gives the request an ID, routes it, turns errors into S3 error
-// responses, and writes the access log.
-func (s3a *S3ApiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	req := &s3Request{Request: r, ID: newRequestID()}
-	rw := &responseRecorder{ResponseWriter: w}
-	rw.Header().Set("x-amz-request-id", req.ID)
+// handle turns h into the HTTP handler for a route: it gives the request an
+// ID, turns errors into S3 error responses, and writes the access log.
+func (s3a *S3ApiServer) handle(op operation, h handlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vars := mux.Vars(r)
+		s3a.serve(w, &s3Request{
+			Request: r,
+			ID:      newRequestID(),
+			Op:      op,
+			Bucket:  vars["bucket"],
+			Key:     vars["object"],
+		}, h)
+	})
+}
 
-	err := s3a.dispatch(rw, req)
+func (s3a *S3ApiServer) serve(w http.ResponseWriter, r *s3Request, h handlerFunc) {
+	start := time.Now()
+	rw := &responseRecorder{ResponseWriter: w}
+	rw.Header().Set("x-amz-request-id", r.ID)
+
+	err := s3a.call(rw, r, h)
 	aborted := false
 	if err != nil {
 		var apiErr *s3Error
 		if !errors.As(err, &apiErr) {
-			s3a.log.Error("request failed", "request_id", req.ID, "error", err)
+			s3a.log.Error("request failed", "request_id", r.ID, "error", err)
 			apiErr = errInternalError
 		}
 		// Once part of an object is sent, an XML error would be taken for
 		// object data. Dropping the connection is how the client finds out.
 		aborted = rw.status != 0
 		if !aborted {
-			writeError(rw, req, apiErr)
+			writeError(rw, r, apiErr)
 		}
 	}
 
 	// The query string is left out because presigned URLs carry their
 	// signature in it.
 	s3a.log.Info("request",
-		"request_id", req.ID,
+		"request_id", r.ID,
 		"remote", r.RemoteAddr,
 		"method", r.Method,
 		"path", r.URL.EscapedPath(),
-		"op", string(req.Op),
+		"op", string(r.Op),
 		"status", rw.status,
 		"bytes", rw.bytes,
 		"duration", time.Since(start),
@@ -117,23 +126,21 @@ func (s3a *S3ApiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// dispatch routes the request and runs its handler. A panic in the handler is
+// call validates the request and runs its handler. A panic in the handler is
 // logged and returned as an error.
-func (s3a *S3ApiServer) dispatch(w http.ResponseWriter, r *s3Request) (err error) {
+func (s3a *S3ApiServer) call(w http.ResponseWriter, r *s3Request, h handlerFunc) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			s3a.log.Error("panic", "request_id", r.ID, "panic", p, "stack", string(debug.Stack()))
 			err = errInternalError
 		}
 	}()
-	if err := r.route(); err != nil {
-		return err
+	if r.Bucket != "" {
+		if err := r.validate(); err != nil {
+			return err
+		}
 	}
-	handler, ok := s3a.handlers[r.Op]
-	if !ok {
-		return errNotImplemented
-	}
-	return handler(w, r)
+	return h(w, r)
 }
 
 // newRequestID returns an ID in the format S3 uses: 16 uppercase hex digits.

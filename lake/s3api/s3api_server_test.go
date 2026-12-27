@@ -16,17 +16,26 @@ import (
 	"time"
 )
 
+// newTestRouter returns the router with GetObject served by get.
+func newTestRouter(log *slog.Logger, get handlerFunc) http.Handler {
+	s3a := NewS3ApiServer(log)
+	router := s3a.newRouter()
+	router.Get(string(opGetObject)).Handler(s3a.handle(opGetObject, get))
+	return router
+}
+
 // newTestServer starts a server whose GetObject is served by get, or by the
 // real handler if get is nil. The returned buffer holds the server's log; read
 // it only after closing the server.
 func newTestServer(t *testing.T, get handlerFunc) (*httptest.Server, *bytes.Buffer) {
 	t.Helper()
 	var log bytes.Buffer
-	s3a := NewS3ApiServer(slog.New(slog.NewTextHandler(&log, nil)))
+	logger := slog.New(slog.NewTextHandler(&log, nil))
+	var router http.Handler = NewS3ApiServer(logger).newRouter()
 	if get != nil {
-		s3a.handlers[opGetObject] = get
+		router = newTestRouter(logger, get)
 	}
-	srv := httptest.NewServer(s3a)
+	srv := httptest.NewServer(router)
 	t.Cleanup(srv.Close)
 	return srv, &log
 }

@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/gorilla/mux"
 )
 
 // operation is the name of an S3 API operation, as in the AWS API reference.
@@ -18,8 +20,8 @@ const opGetObject operation = "GetObject"
 type s3Request struct {
 	*http.Request
 	ID     string
-	Op     operation
-	Bucket string
+	Op     operation // empty if the operation is not implemented
+	Bucket string    // empty if no route matched
 	Key    string
 }
 
@@ -46,59 +48,42 @@ var getObjectOtherQueries = []string{
 	"versionId",
 }
 
-// route sets the bucket, key and operation of the request.
-//
-// http.ServeMux is not used because it cleans paths: it redirects the key
-// "a//b" to "a/b", which is a different object in S3.
-func (r *s3Request) route() error {
-	var err error
-	if r.Bucket, r.Key, err = parsePath(r.URL); err != nil {
-		return err
-	}
-	// URL.Query drops parameters it cannot parse. One of them could be in
-	// getObjectOtherQueries, so refuse the request instead.
-	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		return errInvalidURI
-	}
-	if r.Method != http.MethodGet || r.Key == "" {
+// objectPath matches any object key, including one with line breaks.
+const objectPath = "/{object:(?s).+}"
+
+// newRouter registers the S3 routes. The first match wins, so routes with a
+// query must come before the plain route for the same method and path.
+func (s3a *S3ApiServer) newRouter() *mux.Router {
+	notImplemented := s3a.handle("", func(http.ResponseWriter, *s3Request) error {
 		return errNotImplemented
-	}
+	})
+
+	// Without SkipClean, a request for the key "a//b" would be redirected to
+	// "a/b", which is a different object in S3.
+	router := mux.NewRouter().SkipClean(true)
+	router.NotFoundHandler = notImplemented
+	router.MethodNotAllowedHandler = notImplemented
+
+	bucket := router.PathPrefix("/{bucket}").Subrouter()
 	for _, name := range getObjectOtherQueries {
-		if query.Has(name) {
-			return errNotImplemented
-		}
+		bucket.Methods(http.MethodGet).Path(objectPath).Queries(name, "").Handler(notImplemented)
 	}
-	r.Op = opGetObject
-	return nil
+	bucket.Methods(http.MethodGet).Path(objectPath).Name(string(opGetObject)).
+		Handler(s3a.handle(opGetObject, s3a.GetObjectHandler))
+	return router
 }
 
-// parsePath splits a path-style URL, /bucket/key, and checks both names. The
-// key is empty if the URL names only a bucket, and both are empty for "/".
-func parsePath(u *url.URL) (bucket, key string, err error) {
-	// Split before decoding, so that an encoded slash in the first segment
-	// does not end the bucket name.
-	path, ok := strings.CutPrefix(u.EscapedPath(), "/")
-	if !ok {
-		return "", "", errInvalidURI
+// validate checks the parts of the URL that the route patterns do not.
+func (r *s3Request) validate() error {
+	// Handlers read the query with URL.Query, which silently drops parameters
+	// it cannot parse.
+	if _, err := url.ParseQuery(r.URL.RawQuery); err != nil {
+		return errInvalidURI
 	}
-	if path == "" {
-		return "", "", nil
+	if !validBucketName(r.Bucket) {
+		return errInvalidBucketName
 	}
-	rawBucket, rawKey, _ := strings.Cut(path, "/")
-	if bucket, err = url.PathUnescape(rawBucket); err != nil {
-		return "", "", errInvalidURI
-	}
-	if key, err = url.PathUnescape(rawKey); err != nil {
-		return "", "", errInvalidURI
-	}
-	if !validBucketName(bucket) {
-		return "", "", errInvalidBucketName
-	}
-	if err := checkKey(key); err != nil {
-		return "", "", err
-	}
-	return bucket, key, nil
+	return checkKey(r.Key)
 }
 
 var (

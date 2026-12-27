@@ -1,18 +1,43 @@
 package main
 
 import (
+	"encoding/xml"
+	"log/slog"
 	"net/http"
-	"net/url"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-func TestParsePath(t *testing.T) {
+// routeRequest sends a request through the router. It returns the request the
+// GetObject handler got, or else the S3 error code of the response.
+func routeRequest(t *testing.T, method, uri string) (got *s3Request, code string) {
+	t.Helper()
+	router := newTestRouter(slog.New(slog.DiscardHandler), func(w http.ResponseWriter, r *s3Request) error {
+		got = r
+		return nil
+	})
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(method, uri, nil))
+	if got != nil {
+		return got, ""
+	}
+	if w.Code < 400 {
+		t.Fatalf("%s %.60s: status %d, Location %q", method, uri, w.Code, w.Header().Get("Location"))
+	}
+	var body errorResponse
+	if err := xml.Unmarshal(w.Body.Bytes(), &body); err != nil && method != http.MethodHead {
+		t.Fatalf("%s %.60s: body %q: %v", method, uri, w.Body, err)
+	}
+	return nil, body.Code
+}
+
+func TestBucketAndKey(t *testing.T) {
 	longKey := strings.Repeat("k", maxKeyLength)
 	tests := []struct {
 		uri         string
 		bucket, key string
-		err         error
+		err         *s3Error
 	}{
 		// URIs as the AWS SDK for Go sends them.
 		{uri: "/bkt/a/b.txt?x-id=GetObject", bucket: "bkt", key: "a/b.txt"},
@@ -23,13 +48,12 @@ func TestParsePath(t *testing.T) {
 		{uri: "/bkt/%E1%BA%A3nh.png?x-id=GetObject", bucket: "bkt", key: "ảnh.png"},
 		{uri: "/bkt//lead?x-id=GetObject", bucket: "bkt", key: "/lead"},
 
-		{uri: "/", bucket: "", key: ""},
-		{uri: "/bkt", bucket: "bkt", key: ""},
-		{uri: "/bkt/", bucket: "bkt", key: ""},
 		{uri: "/bkt/a%2Fb", bucket: "bkt", key: "a/b"},
 		{uri: "/bkt/a+b", bucket: "bkt", key: "a+b"},
 		{uri: "/bkt/a%3Facl", bucket: "bkt", key: "a?acl"},
 		{uri: "/bkt/a%2520b", bucket: "bkt", key: "a%20b"},
+		{uri: "/bkt/a%2Fb%20c", bucket: "bkt", key: "a/b c"},
+		{uri: "/bkt/a%0Ab", bucket: "bkt", key: "a\nb"},
 
 		{uri: "/bkt/" + longKey, bucket: "bkt", key: longKey},
 		{uri: "/bkt/" + longKey + "k", err: errKeyTooLong},
@@ -47,17 +71,19 @@ func TestParsePath(t *testing.T) {
 		{uri: "/bkt/./../x", err: errInvalidURI},
 
 		{uri: "/b%2Fkt/key", err: errInvalidBucketName},
-		{uri: "//key", err: errInvalidBucketName},
 		{uri: "/../bkt/key", err: errInvalidBucketName},
 	}
 	for _, tt := range tests {
-		u, err := url.ParseRequestURI(tt.uri) // what net/http uses
-		if err != nil {
-			t.Fatal(err)
-		}
-		bucket, key, err := parsePath(u)
-		if err != tt.err || bucket != tt.bucket || key != tt.key {
-			t.Errorf("parsePath(%.60q) = %q, %.60q, %v; want %q, %.60q, %v", tt.uri, bucket, key, err, tt.bucket, tt.key, tt.err)
+		got, code := routeRequest(t, "GET", tt.uri)
+		switch {
+		case tt.err != nil:
+			if code != tt.err.Code {
+				t.Errorf("GET %.60s: error %q, want %q", tt.uri, code, tt.err.Code)
+			}
+		case got == nil:
+			t.Errorf("GET %.60s: error %q", tt.uri, code)
+		case got.Bucket != tt.bucket || got.Key != tt.key:
+			t.Errorf("GET %.60s: bucket %q, key %.60q; want %q, %.60q", tt.uri, got.Bucket, got.Key, tt.bucket, tt.key)
 		}
 	}
 }
@@ -78,52 +104,55 @@ func TestValidBucketName(t *testing.T) {
 func TestRoute(t *testing.T) {
 	tests := []struct {
 		method, uri string
-		op          operation
-		err         error
+		err         *s3Error // nil if this is GetObject
 	}{
-		{"GET", "/bkt/key", opGetObject, nil},
-		{"GET", "/bkt/key?x-id=GetObject", opGetObject, nil},
-		{"GET", "/bkt/key?response-content-type=text%2Fplain", opGetObject, nil},
-		{"GET", "/bkt/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=0", opGetObject, nil},
-		{"GET", "/bkt/key?unknown=1", opGetObject, nil},
-		{"GET", "/bkt/key?ACL", opGetObject, nil}, // names are case sensitive
-		{"GET", "/bkt/acl", opGetObject, nil},
+		{"GET", "/bkt/key", nil},
+		{"GET", "/bkt/key?x-id=GetObject", nil},
+		{"GET", "/bkt/key?response-content-type=text%2Fplain", nil},
+		{"GET", "/bkt/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=0", nil},
+		{"GET", "/bkt/key?unknown=1", nil},
+		{"GET", "/bkt/key?ACL", nil}, // names are case sensitive
+		{"GET", "/bkt/acl", nil},
 
-		{"GET", "/bkt/key?acl", "", errNotImplemented},
-		{"GET", "/bkt/key?acl=", "", errNotImplemented},
-		{"GET", "/bkt/key?%61cl", "", errNotImplemented},
-		{"GET", "/bkt/key?x-id=GetObject&annotation&annotationName=a", "", errNotImplemented},
-		{"GET", "/bkt/key?attributes", "", errNotImplemented},
-		{"GET", "/bkt/key?legal-hold", "", errNotImplemented},
-		{"GET", "/bkt/key?partNumber=1", "", errNotImplemented},
-		{"GET", "/bkt/key?retention", "", errNotImplemented},
-		{"GET", "/bkt/key?tagging", "", errNotImplemented},
-		{"GET", "/bkt/key?torrent", "", errNotImplemented},
-		{"GET", "/bkt/key?uploadId=u", "", errNotImplemented},
-		{"GET", "/bkt/key?versionId=v", "", errNotImplemented},
+		{"GET", "/bkt/key?acl", errNotImplemented},
+		{"GET", "/bkt/key?acl=", errNotImplemented},
+		{"GET", "/bkt/key?%61cl", errNotImplemented},
+		{"GET", "/bkt/key?x-id=GetObject&annotation&annotationName=a", errNotImplemented},
+		{"GET", "/bkt/key?attributes", errNotImplemented},
+		{"GET", "/bkt/key?legal-hold", errNotImplemented},
+		{"GET", "/bkt/key?partNumber=1", errNotImplemented},
+		{"GET", "/bkt/key?retention", errNotImplemented},
+		{"GET", "/bkt/key?tagging", errNotImplemented},
+		{"GET", "/bkt/key?torrent", errNotImplemented},
+		{"GET", "/bkt/key?uploadId=u", errNotImplemented},
+		{"GET", "/bkt/key?versionId=v", errNotImplemented},
 
 		// Go does not parse these; the acl in them must not go unnoticed.
-		{"GET", "/bkt/key?acl;x", "", errInvalidURI},
-		{"GET", "/bkt/key?acl=%zz", "", errInvalidURI},
+		{"GET", "/bkt/key?acl;x", errInvalidURI},
+		{"GET", "/bkt/key?acl=%zz", errInvalidURI},
 
-		{"GET", "/", "", errNotImplemented},
-		{"GET", "/bkt", "", errNotImplemented},
-		{"GET", "/bkt/", "", errNotImplemented},
-		{"HEAD", "/bkt/key", "", errNotImplemented},
-		{"PUT", "/bkt/key", "", errNotImplemented},
-		{"POST", "/bkt/key", "", errNotImplemented},
-		{"DELETE", "/bkt/key", "", errNotImplemented},
-		{"OPTIONS", "/bkt/key", "", errNotImplemented},
-		{"PUT", "/B/key", "", errInvalidBucketName},
+		{"GET", "/", errNotImplemented},
+		{"GET", "//key", errNotImplemented},
+		{"GET", "/bkt", errNotImplemented},
+		{"GET", "/bkt/", errNotImplemented},
+		{"HEAD", "/bkt/key", errNotImplemented},
+		{"PUT", "/bkt/key", errNotImplemented},
+		{"POST", "/bkt/key", errNotImplemented},
+		{"DELETE", "/bkt/key", errNotImplemented},
+		{"OPTIONS", "/bkt/key", errNotImplemented},
+		{"GET", "/B/key?acl", errInvalidBucketName},
 	}
 	for _, tt := range tests {
-		u, err := url.ParseRequestURI(tt.uri)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r := &s3Request{Request: &http.Request{Method: tt.method, URL: u}}
-		if err := r.route(); err != tt.err || r.Op != tt.op {
-			t.Errorf("%s %s: op %q, error %v; want %q, %v", tt.method, tt.uri, r.Op, err, tt.op, tt.err)
+		got, code := routeRequest(t, tt.method, tt.uri)
+		switch {
+		case tt.err == nil:
+			if got == nil || got.Op != opGetObject {
+				t.Errorf("%s %s: not GetObject, error %q", tt.method, tt.uri, code)
+			}
+		case got != nil:
+			t.Errorf("%s %s: treated as GetObject", tt.method, tt.uri)
+		case code != tt.err.Code && tt.method != "HEAD": // errors to HEAD have no body
+			t.Errorf("%s %s: error %q, want %q", tt.method, tt.uri, code, tt.err.Code)
 		}
 	}
 }
