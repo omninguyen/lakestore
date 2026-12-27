@@ -1,0 +1,74 @@
+# SeaweedFS master + volume server, used as the storage backend while the S3
+# gateway (control plane) and the RDMA data plane are being prototyped.
+#
+# SEAWEEDFS_HOST_IP is the host address the ports are published on, and the
+# address the master hands out as the volume server's publicUrl. There is no
+# authentication, so it defaults to loopback; set it to a LAN/RDMA interface
+# address to reach the servers from another machine.
+
+name: lakestore-seaweedfs
+
+x-seaweedfs: &seaweedfs
+  image: chrislusf/seaweedfs:4.59
+  networks: [lakestore]
+
+services:
+  master:
+    <<: *seaweedfs
+    command:
+      - master
+      - -ip=master
+      - -ip.bind=0.0.0.0
+      - -peers=none # single master, no Raft peers to wait for
+      - -defaultReplication=000 # only one volume server, so no replicas
+      - -telemetry=false # on by default upstream
+    ports:
+      - "${SEAWEEDFS_HOST_IP:-127.0.0.1}:9333:9333" # HTTP
+      - "${SEAWEEDFS_HOST_IP:-127.0.0.1}:19333:19333" # gRPC
+    volumes:
+      - master-data:/data
+    healthcheck:
+      # Ready once the master has elected itself leader.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9333/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  volume:
+    <<: *seaweedfs
+    command:
+      - volume
+      - -ip=volume
+      - -ip.bind=0.0.0.0
+      - -port=8080
+      - -master=master:9333
+      - -publicUrl=${SEAWEEDFS_HOST_IP:-127.0.0.1}:8080
+      # The default of 10s equals Docker's stop timeout, so the server would be
+      # killed before it could close its volumes.
+      - -preStopSeconds=1
+    ports:
+      - "${SEAWEEDFS_HOST_IP:-127.0.0.1}:8080:8080" # HTTP
+      - "${SEAWEEDFS_HOST_IP:-127.0.0.1}:18080:18080" # gRPC
+    volumes:
+      - volume-data:/data
+    depends_on:
+      master:
+        condition: service_healthy
+    healthcheck:
+      # Healthy once the server is heartbeating to the master.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+# Fixed names, so the gateway and data plane containers can join the network
+# and mount the volume files (.dat/.idx) from their own compose files.
+networks:
+  lakestore:
+    name: lakestore
+
+volumes:
+  master-data:
+    name: lakestore-master-data
+  volume-data:
+    name: lakestore-volume-data
