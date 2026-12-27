@@ -6,6 +6,11 @@ Checklist cho mọi công việc:
 - [ ] Chỉ bắt đầu làm sau khi người dùng đã duyệt plan.
 - [ ] Đối chiếu với chuẩn S3 API theo tài liệu của AWS
       (https://docs.aws.amazon.com/AmazonS3/latest/API/) khi thiết kế và khi viết code.
+- [ ] Tham khảo cách triển khai của SeaweedFS (`weed/s3api`) để tiết kiệm thời gian,
+      nhưng chỉ lấy phần thuộc chuẩn AWS S3. Repo này chỉ cần native S3 API, nên bỏ
+      những phần SeaweedFS phải xử lý thêm để hỗ trợ file system (filer, chuẩn hóa
+      key như gộp `a//b` thành `a/b`, thư mục, mount...). Chỗ nào SeaweedFS khác tài
+      liệu AWS thì theo AWS.
 - [ ] Không đưa file `.md` vào nhánh `main` cho tới khi người dùng cho phép.
       Không merge thẳng nhánh develop vào `main`. Khi người dùng yêu cầu mở pull
       request, tạo nhánh riêng từ `main` chỉ chứa thay đổi không phải `.md`:
