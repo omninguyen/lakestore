@@ -12,10 +12,6 @@ concurrency:
 permissions:
   contents: read
 
-defaults:
-  run:
-    working-directory: lake/s3api
-
 jobs:
   vet:
     name: Go Vet
@@ -27,8 +23,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: lake/s3api/go.mod
-          cache-dependency-path: lake/s3api/go.sum
+          go-version-file: go.mod
       - name: Check formatting
         run: diff -u /dev/null <(gofmt -d .)
       - name: Check go.mod
@@ -46,7 +41,6 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: lake/s3api/go.mod
-          cache-dependency-path: lake/s3api/go.sum
+          go-version-file: go.mod
       - name: Test
         run: go test -race -v ./...

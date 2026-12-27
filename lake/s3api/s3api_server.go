@@ -1,4 +1,6 @@
-package main
+// Package s3api is the S3 gateway: it speaks the S3 REST API to clients and
+// acts as the control plane in front of the storage servers.
+package s3api
 
 import (
 	"context"
@@ -20,9 +22,9 @@ const (
 	shutdownTimeout   = 30 * time.Second
 )
 
-// run serves the S3 API on addr until ctx is cancelled, then lets requests in
+// Run serves the S3 API on addr until ctx is cancelled, then lets requests in
 // flight finish.
-func run(ctx context.Context, log *slog.Logger, addr string) error {
+func Run(ctx context.Context, log *slog.Logger, addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
