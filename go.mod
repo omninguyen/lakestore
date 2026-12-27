@@ -8,6 +8,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.3
 	github.com/aws/smithy-go v1.32.1
 	github.com/gorilla/mux v1.8.1
+	github.com/syndtr/goleveldb v1.0.1-0.20220721030215-126854af5e6d
 )
 
 require (
@@ -19,4 +20,5 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.21 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.20 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.21.2 // indirect
+	github.com/golang/snappy v0.0.4 // indirect
 )
