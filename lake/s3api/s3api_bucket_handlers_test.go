@@ -3,13 +3,17 @@ package s3api
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -129,6 +133,134 @@ func TestCreateBucketSDK(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "InvalidLocationConstraint") {
 		t.Errorf("CreateBucket in another region: %v", err)
+	}
+}
+
+func TestReadBucket(t *testing.T) {
+	g := newTestGateway(t)
+	location := func(region string) string {
+		return xml.Header + `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` + region + "</LocationConstraint>"
+	}
+	for region, want := range map[string]string{"us-east-1": location(""), "hcm": location("hcm")} {
+		g.s3a.region = region
+		for _, path := range []string{"/bkt", "/bkt/"} {
+			resp, _ := g.do(t, "HEAD", path+"?x-id=HeadBucket")
+			if h := resp.Header; resp.StatusCode != http.StatusOK || h.Get("x-amz-bucket-region") != region || h.Get("x-amz-access-point-alias") != "false" {
+				t.Errorf("HEAD %s in %s: status %d, %v", path, region, resp.StatusCode, h)
+			}
+			if resp, body := g.do(t, "GET", path+"?location"); resp.StatusCode != http.StatusOK || body != want {
+				t.Errorf("GET %s?location in %s: status %d, %s", path, region, resp.StatusCode, body)
+			}
+		}
+	}
+	if resp, _ := g.do(t, "HEAD", "/other"); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("HEAD of a missing bucket: status %d", resp.StatusCode)
+	}
+	if resp, _ := g.do(t, "HEAD", "/bkt", "x-amz-expected-bucket-owner", "1"); resp.StatusCode != http.StatusNotImplemented {
+		t.Errorf("HEAD with an expected owner: status %d", resp.StatusCode)
+	}
+	if _, body := g.do(t, "GET", "/other?location"); !strings.Contains(body, "NoSuchBucket") {
+		t.Errorf("location of a missing bucket: %s", body)
+	}
+}
+
+func TestListBuckets(t *testing.T) {
+	store := newMemoryStore()
+	s3a := &S3ApiServer{log: slog.New(slog.DiscardHandler), region: "hcm", metadata: store}
+	srv := httptest.NewServer(s3a.newRouter())
+	defer srv.Close()
+	g := &testGateway{Server: srv}
+
+	bucket := func(name, region string) string {
+		if region != "" {
+			region = "<BucketRegion>" + region + "</BucketRegion>"
+		}
+		return "<Bucket><Name>" + name + "</Name><CreationDate>2026-01-02T03:04:05.006Z</CreationDate>" + region + "</Bucket>"
+	}
+	check := func(query, want string) {
+		t.Helper()
+		resp, body := g.do(t, "GET", "/"+query)
+		want = xml.Header + `<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` + want + "</ListAllMyBucketsResult>"
+		if resp.StatusCode != http.StatusOK || body != want {
+			t.Errorf("GET /%s: status %d\n got %s\nwant %s", query, resp.StatusCode, body, want)
+		}
+	}
+	check("", "<Buckets></Buckets>")
+	for _, name := range []string{"logs-1", "data", "logs-2"} {
+		if err := store.CreateBucket(t.Context(), name); err != nil {
+			t.Fatal(err)
+		}
+		store.created[name] = time.Date(2026, 1, 2, 3, 4, 5, 6789000, time.UTC)
+	}
+	token := continuationToken
+	check("?x-id=ListBuckets", "<Buckets>"+bucket("data", "")+bucket("logs-1", "")+bucket("logs-2", "")+"</Buckets>")
+	check("?max-buckets=2", "<Buckets>"+bucket("data", "hcm")+bucket("logs-1", "hcm")+"</Buckets><ContinuationToken>"+token("logs-1")+"</ContinuationToken>")
+	check("?max-buckets=2&continuation-token="+token("logs-1"), "<Buckets>"+bucket("logs-2", "hcm")+"</Buckets>")
+	check("?max-buckets=3&bucket-region=hcm", "<Buckets>"+bucket("data", "hcm")+bucket("logs-1", "hcm")+bucket("logs-2", "hcm")+"</Buckets>")
+	check("?prefix=logs", "<Buckets>"+bucket("logs-1", "hcm")+bucket("logs-2", "hcm")+"</Buckets><Prefix>logs</Prefix>")
+	check("?prefix=x", "<Buckets></Buckets><Prefix>x</Prefix>")
+
+	for query, code := range map[string]string{
+		"max-buckets=0":             "InvalidArgument",
+		"max-buckets=10001":         "InvalidArgument",
+		"max-buckets=x":             "InvalidArgument",
+		"continuation-token=logs-1": "InvalidArgument",
+		"bucket-region=us-east-1":   "InvalidArgument",
+		"prefix=%ff":                "InvalidURI",
+	} {
+		if resp, body := g.do(t, "GET", "/?"+query); !strings.Contains(body, "<Code>"+code+"<") {
+			t.Errorf("GET /?%s: status %d, %s", query, resp.StatusCode, body)
+		}
+	}
+
+	// Without parameters, clients expect all buckets at once.
+	for i := range maxListedBuckets {
+		if err := store.CreateBucket(t.Context(), fmt.Sprintf("many-%05d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for query, want := range map[string]int{"": maxListedBuckets + 3, "?bucket-region=hcm": maxListedBuckets} {
+		_, body := g.do(t, "GET", "/"+query)
+		if got := strings.Count(body, "<Bucket>"); got != want || strings.Contains(body, "ContinuationToken") != (query != "") {
+			t.Errorf("GET /%s: %d buckets, want %d", query, got, want)
+		}
+	}
+}
+
+func TestBucketsSDK(t *testing.T) {
+	g := newTestGateway(t)
+	client := g.signedClient(t)
+	for _, name := range []string{"one", "two"} {
+		if err := g.store.CreateBucket(t.Context(), name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var names []string
+	pages := s3.NewListBucketsPaginator(client, &s3.ListBucketsInput{MaxBuckets: aws.Int32(2)})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bucket := range page.Buckets {
+			names = append(names, *bucket.Name)
+			if time.Since(*bucket.CreationDate).Abs() > time.Minute {
+				t.Errorf("%s was created %v", *bucket.Name, bucket.CreationDate)
+			}
+		}
+	}
+	if !slices.Equal(names, []string{"bkt", "one", "two"}) {
+		t.Errorf("buckets: %v", names)
+	}
+	if _, err := client.HeadBucket(t.Context(), &s3.HeadBucketInput{Bucket: aws.String("bkt")}); err != nil {
+		t.Errorf("HeadBucket: %v", err)
+	}
+	var missing *types.NotFound
+	if _, err := client.HeadBucket(t.Context(), &s3.HeadBucketInput{Bucket: aws.String("other")}); !errors.As(err, &missing) {
+		t.Errorf("HeadBucket of a missing bucket: %v", err)
+	}
+	if out, err := client.GetBucketLocation(t.Context(), &s3.GetBucketLocationInput{Bucket: aws.String("bkt")}); err != nil || out.LocationConstraint != "" {
+		t.Errorf("GetBucketLocation: %v, %v", out, err)
 	}
 }
 

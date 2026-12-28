@@ -26,6 +26,12 @@ type MetadataStore interface {
 	// CreateBucket adds a bucket. It returns ErrBucketAlreadyOwnedByYou if the
 	// bucket exists.
 	CreateBucket(ctx context.Context, bucket string) error
+	// GetBucket returns ErrNoSuchBucket if there is no such bucket.
+	GetBucket(ctx context.Context, bucket string) (*BucketMetadata, error)
+	// ListBuckets returns the buckets whose names begin with prefix and sort
+	// after the name after, in the order of their names, but no more than limit,
+	// which is not 0.
+	ListBuckets(ctx context.Context, prefix, after string, limit int) ([]*BucketMetadata, error)
 	// PutObject adds an object, or replaces the one with the same key. It
 	// returns ErrNoSuchBucket if there is no such bucket.
 	//
@@ -209,6 +215,7 @@ func SplitParts(parts []*PartMetadata, object *ObjectMetadata) (used, unused []*
 
 // BucketMetadata is what the gateway knows about a bucket, stored as JSON too.
 type BucketMetadata struct {
+	Name    string    `json:"-"` // set by the store
 	Created time.Time `json:"created"`
 }
 

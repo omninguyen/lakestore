@@ -231,6 +231,7 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 	})
 
 	t.Run("Delete", func(t *testing.T) { testDelete(t, s) })
+	t.Run("ListBuckets", func(t *testing.T) { testListBuckets(t, s) })
 	t.Run("List", func(t *testing.T) { testList(t, s) })
 	t.Run("ListDuringWrites", func(t *testing.T) { testListDuringWrites(t, s) })
 	t.Run("Upload", func(t *testing.T) { testUpload(t, s) })
@@ -332,6 +333,55 @@ func testDelete(t *testing.T, s s3api.MetadataStore) {
 		return nil
 	}); err != nil {
 		t.Error(err)
+	}
+}
+
+func testListBuckets(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	before := time.Now().Add(-time.Minute)
+	names := []string{"names", "names-1", "names.1", "names0", "names1"}
+	for _, name := range []string{"names1", "names", "names.1", "name", "names-1", "names0", "namet"} {
+		if err := s.CreateBucket(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+		if bucket, err := s.GetBucket(ctx, name); err != nil || bucket.Name != name || !bucket.Created.After(before) || bucket.Created.After(time.Now()) {
+			t.Errorf("GetBucket(%q) = %v, %v", name, bucket, err)
+		}
+	}
+	if bucket, err := s.GetBucket(ctx, "names-"); bucket != nil || !errors.Is(err, s3api.ErrNoSuchBucket) {
+		t.Errorf("GetBucket of a missing bucket = %v, %v", bucket, err)
+	}
+	for _, tt := range []struct {
+		prefix, after string
+		limit         int
+		want          []string
+	}{
+		{"names", "", math.MaxInt, names},
+		{"names", "", 5, names},
+		{"names", "", 4, names[:4]},
+		{"names", "names-1", 2, names[2:4]},
+		{"names", "names-", 1, names[1:2]},
+		{"names", "name", 1, names[:1]},
+		{"names", "names1", 9, nil},
+		{"names", "namet", 9, nil},
+		{"names1", "", 9, names[4:]},
+		{"namesx", "", 9, nil},
+		{"", "names0", 2, []string{"names1", "namet"}},
+	} {
+		list, err := s.ListBuckets(ctx, tt.prefix, tt.after, tt.limit)
+		var got []string
+		for _, bucket := range list {
+			got = append(got, bucket.Name)
+			if want, err := s.GetBucket(ctx, bucket.Name); err != nil || !reflect.DeepEqual(bucket, want) {
+				t.Errorf("listed %v, want %v, %v", bucket, want, err)
+			}
+		}
+		if err != nil || !slices.Equal(got, tt.want) {
+			t.Errorf("ListBuckets(%q, %q, %d) = %v, %v; want %v", tt.prefix, tt.after, tt.limit, got, err, tt.want)
+		}
+	}
+	if all, err := s.ListBuckets(ctx, "", "", math.MaxInt); err != nil || len(all) < 10 || all[0].Name != "bkt" {
+		t.Errorf("all buckets: %v, %v", all, err)
 	}
 }
 

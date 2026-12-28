@@ -20,6 +20,7 @@ import (
 type memoryStore struct {
 	mu      sync.Mutex
 	buckets map[string]map[string]*ObjectMetadata
+	created map[string]time.Time        // the buckets
 	uploads map[[3]string]*memoryUpload // by bucket, key and ID
 	garbage map[string]*Garbage         // by ID
 	added   int                         // to garbage, ever
@@ -31,7 +32,7 @@ type memoryUpload struct {
 }
 
 func newMemoryStore() *memoryStore {
-	return &memoryStore{buckets: map[string]map[string]*ObjectMetadata{}, uploads: map[[3]string]*memoryUpload{}, garbage: map[string]*Garbage{}}
+	return &memoryStore{buckets: map[string]map[string]*ObjectMetadata{}, created: map[string]time.Time{}, uploads: map[[3]string]*memoryUpload{}, garbage: map[string]*Garbage{}}
 }
 
 func (s *memoryStore) CreateBucket(_ context.Context, bucket string) error {
@@ -41,7 +42,29 @@ func (s *memoryStore) CreateBucket(_ context.Context, bucket string) error {
 		return ErrBucketAlreadyOwnedByYou
 	}
 	s.buckets[bucket] = make(map[string]*ObjectMetadata)
+	s.created[bucket] = time.Now()
 	return nil
+}
+
+func (s *memoryStore) GetBucket(_ context.Context, bucket string) (*BucketMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.buckets[bucket] == nil {
+		return nil, ErrNoSuchBucket
+	}
+	return &BucketMetadata{bucket, s.created[bucket]}, nil
+}
+
+func (s *memoryStore) ListBuckets(_ context.Context, prefix, after string, limit int) ([]*BucketMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var list []*BucketMetadata
+	for _, name := range slices.Sorted(maps.Keys(s.buckets)) {
+		if strings.HasPrefix(name, prefix) && name > after && len(list) < limit {
+			list = append(list, &BucketMetadata{name, s.created[name]})
+		}
+	}
+	return list, nil
 }
 
 func (s *memoryStore) PutObject(_ context.Context, bucket, key string, object *ObjectMetadata, check func(*ObjectMetadata) error) error {

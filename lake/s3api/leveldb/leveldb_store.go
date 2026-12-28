@@ -144,6 +144,18 @@ func (s *store) CreateBucket(_ context.Context, bucket string) error {
 	return s.db.Put(bucketKey(bucket), value, durable)
 }
 
+func (s *store) GetBucket(_ context.Context, bucket string) (*s3api.BucketMetadata, error) {
+	metadata, err := get[s3api.BucketMetadata](s, bucketKey(bucket))
+	if err == nil && metadata == nil {
+		err = s3api.ErrNoSuchBucket
+	}
+	if err != nil {
+		return nil, err
+	}
+	metadata.Name = bucket
+	return metadata, nil
+}
+
 func (s *store) PutObject(_ context.Context, bucket, key string, object *s3api.ObjectMetadata, check func(current *s3api.ObjectMetadata) error) error {
 	return s.writeObject(bucket, key, object, check)
 }

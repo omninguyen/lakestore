@@ -21,8 +21,11 @@ const (
 	opCreateMultipartUpload   operation = "CreateMultipartUpload"
 	opDeleteObject            operation = "DeleteObject"
 	opDeleteObjects           operation = "DeleteObjects"
+	opGetBucketLocation       operation = "GetBucketLocation"
 	opGetObject               operation = "GetObject"
+	opHeadBucket              operation = "HeadBucket"
 	opHeadObject              operation = "HeadObject"
+	opListBuckets             operation = "ListBuckets"
 	opListObjects             operation = "ListObjects"
 	opListObjectsV2           operation = "ListObjectsV2"
 	opListParts               operation = "ListParts"
@@ -64,8 +67,9 @@ var readObjectOtherQueries = []string{
 	"versionId",
 }
 
-// readBucketOtherQueries are the query parameters that make a GET on a bucket
-// something other than listing its objects, as in readObjectOtherQueries.
+// readBucketOtherQueries are the query parameters that make a GET or HEAD on a
+// bucket something other than listing its objects or checking that it exists, as
+// in readObjectOtherQueries.
 var readBucketOtherQueries = []string{
 	"abac",
 	"accelerate",
@@ -76,7 +80,6 @@ var readBucketOtherQueries = []string{
 	"intelligent-tiering",
 	"inventory",
 	"lifecycle",
-	"location",
 	"logging",
 	"metadataConfiguration",
 	"metadataTable",
@@ -147,6 +150,7 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 	router.NotFoundHandler = notImplemented
 	router.MethodNotAllowedHandler = notImplemented
 
+	router.Methods(http.MethodGet).Path("/").Handler(s3a.handle(opListBuckets, s3a.ListBucketsHandler))
 	bucket := router.PathPrefix("/{bucket}").Subrouter()
 	for _, name := range readObjectOtherQueries {
 		bucket.Methods(http.MethodGet, http.MethodHead).Path(objectPath).Queries(name, "").Handler(notImplemented)
@@ -160,8 +164,12 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 		Handler(s3a.handle(opHeadObject, s3a.HeadObjectHandler))
 	for _, path := range []string{"", "/"} {
 		for _, name := range readBucketOtherQueries {
-			bucket.Methods(http.MethodGet).Path(path).Queries(name, "").Handler(notImplemented)
+			bucket.Methods(http.MethodGet, http.MethodHead).Path(path).Queries(name, "").Handler(notImplemented)
 		}
+		bucket.Methods(http.MethodHead).Path(path).
+			Handler(s3a.handle(opHeadBucket, s3a.HeadBucketHandler))
+		bucket.Methods(http.MethodGet).Path(path).Queries("location", "").
+			Handler(s3a.handle(opGetBucketLocation, s3a.GetBucketLocationHandler))
 		bucket.Methods(http.MethodGet).Path(path).Queries("list-type", "2").
 			Handler(s3a.handle(opListObjectsV2, s3a.ListObjectsV2Handler))
 		bucket.Methods(http.MethodGet).Path(path).Queries("list-type", "").Handler(notImplemented)
