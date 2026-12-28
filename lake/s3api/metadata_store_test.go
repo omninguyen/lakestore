@@ -1,224 +1,126 @@
 package s3api
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
-	"fmt"
-	"reflect"
+	"os"
+	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
-	"time"
-
-	"github.com/syndtr/goleveldb/leveldb/storage"
 )
 
-func openTestStore(t *testing.T, dir string) *MetadataStore {
+// memoryStore is a store for the tests of this package. They cannot use those
+// for real databases, whose packages import this one.
+type memoryStore map[string]map[string]*ObjectMetadata
+
+func (s memoryStore) CreateBucket(_ context.Context, bucket string) error {
+	if s[bucket] == nil {
+		s[bucket] = make(map[string]*ObjectMetadata)
+	}
+	return nil
+}
+
+func (s memoryStore) PutObject(_ context.Context, bucket, key string, object *ObjectMetadata) error {
+	if s[bucket] == nil {
+		return ErrNoSuchBucket
+	}
+	s[bucket][key] = object
+	return nil
+}
+
+func (s memoryStore) GetObject(_ context.Context, bucket, key string) (*ObjectMetadata, error) {
+	if s[bucket] == nil {
+		return nil, ErrNoSuchBucket
+	}
+	if object, ok := s[bucket][key]; ok {
+		return object, nil
+	}
+	return nil, ErrNoSuchKey
+}
+
+func (memoryStore) Close() error { return nil }
+
+func init() {
+	RegisterMetadataStore("memory", func(config json.RawMessage) (MetadataStore, error) {
+		if string(config) == `"broken"` {
+			return nil, errors.New("disk on fire")
+		}
+		return memoryStore{}, nil
+	})
+}
+
+// metadataConfig writes a metadata configuration and returns its path.
+func metadataConfig(t *testing.T, content string) string {
 	t.Helper()
-	s, err := OpenMetadataStore(dir)
+	path := filepath.Join(t.TempDir(), "metadata.json")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestOpenMetadataStore(t *testing.T) {
+	for _, tt := range []struct {
+		config, want string // want is empty if the store must open
+	}{
+		{`{"store": "memory"}`, ""},
+		{`{"store": "memory", "memory": {}, "other": {"password": "hush"}}`, ""},
+		{`{"store": "memory", "memory": "broken"}`, "open metadata store memory: disk on fire"},
+		{`{"store": "other", "other": {"password": "hush"}}`, `store is "other", but this program supports: memory`},
+		{`{"memory": {}}`, `store is ""`},
+		{`{"store": 1}`, "cannot unmarshal"},
+		{`{"store": "memory"`, "unexpected end"},
+		{`{"store": "memory"} {}`, "after top-level value"},
+	} {
+		s, err := OpenMetadataStore(metadataConfig(t, tt.config))
+		if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
+			t.Errorf("%s: %v, want %q", tt.config, err, tt.want)
+		}
+		if err == nil {
+			s.Close()
+		} else if strings.Contains(err.Error(), "hush") {
+			t.Errorf("%s: the error tells the password: %v", tt.config, err)
+		}
+	}
+	if _, err := OpenMetadataStore(filepath.Join(t.TempDir(), "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing file: %v", err)
+	}
+}
+
+func TestRegisterMetadataStoreTwice(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("a second store took the name of the first")
+		}
+	}()
+	RegisterMetadataStore("memory", nil)
+}
+
+func TestOpenedStoreRejectsInvalidMetadata(t *testing.T) {
+	ctx := t.Context()
+	s, err := OpenMetadataStore(metadataConfig(t, `{"store": "memory"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s
-}
-
-func testObject(etag string) *ObjectMetadata {
-	return &ObjectMetadata{
-		Size:         12,
-		ETag:         etag,
-		LastModified: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
-		Headers:      map[string]string{"Content-Type": "text/plain"},
-		UserMetadata: map[string]string{"owner": "ảnh"},
-		Chunks:       []Chunk{{"3,01637037d6", 8}, {"4,01637037d7", 4}},
-	}
-}
-
-func TestMetadataStore(t *testing.T) {
-	dir := t.TempDir()
-	s := openTestStore(t, dir)
-	for _, bucket := range []string{"bkt", "bkt2"} {
-		if err := s.CreateBucket(bucket); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Keys that a file system would treat as the same, or not accept.
-	keys := []string{"a/b", "a//b", "a/b/", "/a/b", "a/./b", "ảnh +1.png", "a\nb\x00c", "bkt2/k", "2x", strings.Repeat("k", maxKeyLength)}
-	for i, key := range keys {
-		if err := s.PutObject("bkt", key, testObject("old")); err != nil {
-			t.Fatalf("PutObject(%q): %v", key, err)
-		}
-		if err := s.PutObject("bkt", key, testObject(fmt.Sprint(i))); err != nil {
-			t.Fatalf("PutObject(%q): %v", key, err)
-		}
-	}
-	if err := s.PutObject("bkt", "empty", &ObjectMetadata{ETag: "e"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	s = openTestStore(t, dir)
 	defer s.Close()
-	for i, key := range keys {
-		if got, err := s.GetObject("bkt", key); err != nil || !reflect.DeepEqual(got, testObject(fmt.Sprint(i))) {
-			t.Errorf("GetObject(%q) = %+v, %v", key, got, err)
-		}
-	}
-	if got, err := s.GetObject("bkt", "empty"); err != nil || got.Size != 0 || got.ETag != "e" {
-		t.Errorf("empty object: %+v, %v", got, err)
-	}
-	for _, tt := range []struct {
-		bucket, key string
-		want        error
-	}{
-		{"bkt", "a", errNoSuchKey},
-		{"bkt2", "k", errNoSuchKey},
-		{"bkt2", "a/b", errNoSuchKey},
-		{"bkt2", "x", errNoSuchKey}, // not "2x" in bkt
-		{"other", "a/b", errNoSuchBucket},
-	} {
-		if got, err := s.GetObject(tt.bucket, tt.key); got != nil || !errors.Is(err, tt.want) {
-			t.Errorf("GetObject(%q, %q) = %+v, %v; want %v", tt.bucket, tt.key, got, err, tt.want)
-		}
-	}
-}
-
-func TestMetadataStoreRejects(t *testing.T) {
-	s := openTestStore(t, t.TempDir())
-	defer s.Close()
-	if err := s.CreateBucket("bkt"); err != nil {
+	if err := s.CreateBucket(ctx, "bkt"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CreateBucket("a/b"); !errors.Is(err, errInvalidBucketName) {
+	if err := s.CreateBucket(ctx, "a/b"); !errors.Is(err, errInvalidBucketName) {
 		t.Errorf("CreateBucket(a/b): %v", err)
 	}
-	if err := s.PutObject("other", "k", testObject("")); !errors.Is(err, errNoSuchBucket) {
-		t.Errorf("PutObject in a missing bucket: %v", err)
-	}
-	if err := s.PutObject("bkt", strings.Repeat("k", maxKeyLength+1), testObject("")); !errors.Is(err, errKeyTooLong) {
+	object := &ObjectMetadata{Size: 3, Chunks: []Chunk{{"1,a", 2}, {"2,b", 1}}}
+	if err := s.PutObject(ctx, "bkt", strings.Repeat("k", maxKeyLength+1), object); !errors.Is(err, errKeyTooLong) {
 		t.Errorf("PutObject with a long key: %v", err)
 	}
-	short := testObject("")
-	short.Chunks = short.Chunks[:1]
-	if err := s.PutObject("bkt", "k", short); err == nil {
+	if err := s.PutObject(ctx, "bkt", "short", &ObjectMetadata{Size: 3, Chunks: object.Chunks[:1]}); err == nil {
 		t.Error("PutObject accepted an object with missing data")
 	}
-	if _, err := s.GetObject("bkt", "k"); !errors.Is(err, errNoSuchKey) {
+	if _, err := s.GetObject(ctx, "bkt", "short"); !errors.Is(err, ErrNoSuchKey) {
 		t.Errorf("GetObject after a rejected PutObject: %v", err)
 	}
-}
-
-func TestCreateBucketKeepsExisting(t *testing.T) {
-	s := openTestStore(t, t.TempDir())
-	defer s.Close()
-	created := func() string {
-		value, err := s.db.Get(bucketKey("bkt"), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(value)
-	}
-	if err := s.CreateBucket("bkt"); err != nil {
-		t.Fatal(err)
-	}
-	before := created()
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Go(func() {
-			if err := s.CreateBucket("bkt"); err != nil {
-				t.Error(err)
-			}
-		})
-	}
-	wg.Wait()
-	if after := created(); after != before {
-		t.Errorf("bucket changed from %s to %s", before, after)
-	}
-}
-
-func TestMetadataStoreOpensOnce(t *testing.T) {
-	dir := t.TempDir()
-	s := openTestStore(t, dir)
-	if second, err := OpenMetadataStore(dir); err == nil {
-		second.Close()
-		t.Error("the store was opened twice")
-	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	openTestStore(t, dir).Close()
-}
-
-// failingStorage fails to sync the journal once when fail is set.
-type failingStorage struct {
-	storage.Storage
-	fail *bool
-}
-
-type failingJournal struct {
-	storage.Writer
-	fail *bool
-}
-
-func (s failingStorage) Create(fd storage.FileDesc) (storage.Writer, error) {
-	w, err := s.Storage.Create(fd)
-	if err != nil || fd.Type != storage.TypeJournal {
-		return w, err
-	}
-	return failingJournal{w, s.fail}, nil
-}
-
-func (w failingJournal) Sync() error {
-	if *w.fail {
-		*w.fail = false
-		return errors.New("disk failed")
-	}
-	return w.Writer.Sync()
-}
-
-// Whatever was reported as written must be there after a restart, also if the
-// disk failed in between.
-func TestMetadataStoreAfterFailedSync(t *testing.T) {
-	dir := t.TempDir()
-	files, err := storage.OpenFile(dir, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fail := false
-	s, err := newMetadataStore(failingStorage{files, &fail})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.CreateBucket("bkt"); err != nil {
-		t.Fatal(err)
-	}
-	written := []string{"before"}
-	if err := s.PutObject("bkt", "before", testObject("")); err != nil {
-		t.Fatal(err)
-	}
-	fail = true
-	if err := s.PutObject("bkt", "during", testObject("")); err == nil {
-		t.Error("a write that was not synced succeeded")
-	}
-	for i := range 3 {
-		key := fmt.Sprint("after", i)
-		if s.PutObject("bkt", key, testObject("")) == nil {
-			written = append(written, key)
-		}
-	}
-	if _, err := s.GetObject("bkt", "before"); err != nil {
-		t.Errorf("reading after the failure: %v", err)
-	}
-	s.Close()
-
-	s = openTestStore(t, dir)
-	defer s.Close()
-	for _, key := range written {
-		if _, err := s.GetObject("bkt", key); err != nil {
-			t.Errorf("%s was written, but after a restart: %v", key, err)
-		}
-	}
-	if err := s.PutObject("bkt", "new", testObject("")); err != nil {
-		t.Errorf("writing after a restart: %v", err)
+	if err := s.PutObject(ctx, "bkt", "k", object); err != nil {
+		t.Errorf("PutObject: %v", err)
 	}
 }

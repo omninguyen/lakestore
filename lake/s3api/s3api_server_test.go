@@ -73,11 +73,11 @@ func get(t *testing.T, method, url string) *http.Response {
 }
 
 func TestErrorResponses(t *testing.T) {
-	srv, _ := newTestServer(t, func(http.ResponseWriter, *s3Request) error { return errNoSuchKey })
-	checkS3Error(t, get(t, "GET", srv.URL+"/bkt/a//b"), errNoSuchKey, "/bkt/a//b")
+	srv, _ := newTestServer(t, func(http.ResponseWriter, *s3Request) error { return ErrNoSuchKey })
+	checkS3Error(t, get(t, "GET", srv.URL+"/bkt/a//b"), ErrNoSuchKey, "/bkt/a//b")
 	checkS3Error(t, get(t, "GET", srv.URL+"/bkt/k?acl"), errNotImplemented, "/bkt/k")
 	checkS3Error(t, get(t, "GET", srv.URL+"/Bad_Bucket/k"), errInvalidBucketName, "/Bad_Bucket/k")
-	checkS3Error(t, get(t, "GET", srv.URL+"/bkt/%3Cx%3E&y"), errNoSuchKey, "/bkt/<x>&y")
+	checkS3Error(t, get(t, "GET", srv.URL+"/bkt/%3Cx%3E&y"), ErrNoSuchKey, "/bkt/<x>&y")
 
 	resp := get(t, "HEAD", srv.URL+"/bkt/k?acl")
 	if resp.StatusCode != http.StatusNotImplemented || resp.Header.Get("x-amz-request-id") == "" {
@@ -242,6 +242,7 @@ func TestRunNeedsAuthenticationOutsideLoopback(t *testing.T) {
 	if err := os.WriteFile(config, []byte(`{"identities": [{"name": "alice", "credentials": [{"accessKey": "A", "secretKey": "hush"}]}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	metadata := metadataConfig(t, `{"store": "memory"}`)
 	stopped, cancel := context.WithCancel(t.Context())
 	cancel() // Run stops as soon as it is serving
 	for _, tt := range []struct {
@@ -254,7 +255,7 @@ func TestRunNeedsAuthenticationOutsideLoopback(t *testing.T) {
 		{Options{Addr: "0.0.0.0:0", ConfigPath: config}, ""},
 		{Options{Addr: "127.0.0.1:0", ConfigPath: config + ".missing"}, "load identities"},
 	} {
-		tt.opts.MetadataDir = t.TempDir()
+		tt.opts.MetadataPath = metadata
 		err := Run(stopped, slog.New(slog.DiscardHandler), tt.opts)
 		if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
 			t.Errorf("Run(%+v) = %v, want %q", tt.opts, err, tt.want)

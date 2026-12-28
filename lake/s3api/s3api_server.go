@@ -24,11 +24,11 @@ const (
 )
 
 type Options struct {
-	Addr        string // address to listen on
-	ConfigPath  string // identity file; empty turns authentication off
-	Region      string // region that clients must sign requests for
-	MetadataDir string // where the metadata store keeps its files
-	Master      string // host:port of the SeaweedFS master
+	Addr         string // address to listen on
+	ConfigPath   string // identity file; empty turns authentication off
+	Region       string // region that clients must sign requests for
+	MetadataPath string // metadata configuration, see OpenMetadataStore
+	Master       string // host:port of the SeaweedFS master
 }
 
 // Run serves the S3 API until ctx is cancelled, then lets requests in flight
@@ -56,7 +56,7 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 		}
 		log.Warn("authentication is off: use an identity file to turn it on")
 	}
-	store, err := OpenMetadataStore(opts.MetadataDir)
+	store, err := OpenMetadataStore(opts.MetadataPath)
 	if err != nil {
 		ln.Close()
 		return err
@@ -100,7 +100,7 @@ func serve(ctx context.Context, log *slog.Logger, ln net.Listener, handler http.
 type S3ApiServer struct {
 	log      *slog.Logger
 	iam      *IdentityAccessManagement // nil turns authentication off
-	metadata *MetadataStore
+	metadata MetadataStore
 	volumes  *volumeClient
 }
 
