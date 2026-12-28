@@ -504,7 +504,7 @@ func (s3a *S3ApiServer) ListPartsHandler(w http.ResponseWriter, r *s3Request) er
 		result.NextPartNumberMarker = part.Number
 		result.Parts = append(result.Parts, listedPart{
 			PartNumber:   part.Number,
-			LastModified: part.LastModified.UTC().Format("2006-01-02T15:04:05.000Z"),
+			LastModified: formatTime(part.LastModified),
 			ETag:         `"` + part.ETag + `"`,
 			Size:         part.Size,
 			Checksum:     newChecksumElement(part.Checksum),
