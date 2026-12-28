@@ -182,7 +182,7 @@ func (s3a *S3ApiServer) call(w http.ResponseWriter, r *s3Request, h handlerFunc)
 		return err
 	}
 	if s3a.iam != nil {
-		if r.Identity, err = s3a.iam.authenticate(r.Request, time.Now()); err != nil {
+		if r.Identity, r.signature, err = s3a.iam.authenticate(r.Request, time.Now()); err != nil {
 			return err
 		}
 	}

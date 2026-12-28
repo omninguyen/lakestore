@@ -39,11 +39,14 @@ var (
 	crc64NVMETable = crc64.MakeTable(0x9a6c9329ac4bc9b5)
 )
 
+var errMultipleChecksums = invalidRequest("Expecting a single x-amz-checksum- header. Multiple checksum Types are not allowed.")
+
 // checksumVerifier computes the checksum of the data written to it.
 type checksumVerifier struct {
 	hash.Hash
 	algorithm string
-	want      string // empty if the client sent no checksum
+	want      string // empty if the client sent no checksum before the data
+	trailer   string // name of the header with the checksum after the data, if any
 }
 
 // newChecksumVerifier returns a verifier for the checksum in the headers of an
@@ -52,24 +55,29 @@ func newChecksumVerifier(h http.Header) (*checksumVerifier, error) {
 	v := &checksumVerifier{algorithm: defaultChecksum}
 	for name := range h {
 		algorithm, ok := strings.CutPrefix(name, "X-Amz-Checksum-")
-		if !ok {
+		if !ok || algorithm == "Algorithm" { // MinIO clients only name the algorithm
 			continue
 		}
 		if v.want != "" {
-			return nil, invalidRequest("Expecting a single x-amz-checksum- header. Multiple checksum Types are not allowed.")
+			return nil, errMultipleChecksums
 		}
 		v.algorithm, v.want = strings.ToUpper(algorithm), h.Get(name)
-		newHash := checksumAlgorithms[v.algorithm]
-		if newHash == nil {
-			return nil, errNotImplemented
+		if err := v.checkValue(); err != nil {
+			return nil, err
 		}
-		sum, err := base64.StdEncoding.Strict().DecodeString(v.want)
-		if err != nil || len(sum) != newHash().Size() {
-			return nil, invalidRequest("Value for " + strings.ToLower(name) + " header is invalid.")
+	}
+	if trailer := strings.ToLower(h.Get("X-Amz-Trailer")); trailer != "" {
+		if v.want != "" {
+			return nil, errMultipleChecksums
+		}
+		algorithm, ok := strings.CutPrefix(trailer, "x-amz-checksum-")
+		v.trailer, v.algorithm = trailer, strings.ToUpper(algorithm)
+		if !ok || checksumAlgorithms[v.algorithm] == nil {
+			return nil, errNotImplemented
 		}
 	}
 	if algorithm := h.Get("X-Amz-Sdk-Checksum-Algorithm"); algorithm != "" {
-		if v.want == "" {
+		if v.want == "" && v.trailer == "" {
 			return nil, invalidRequest("x-amz-sdk-checksum-algorithm specified, but no corresponding x-amz-checksum-* or x-amz-trailer headers were found.")
 		}
 		if !strings.EqualFold(algorithm, v.algorithm) {
@@ -80,8 +88,28 @@ func newChecksumVerifier(h http.Header) (*checksumVerifier, error) {
 	return v, nil
 }
 
-// verify returns the checksum of the data, unless the client sent another one.
-func (v *checksumVerifier) verify() (*Checksum, error) {
+// checkValue checks the format of the checksum from the client.
+func (v *checksumVerifier) checkValue() error {
+	newHash := checksumAlgorithms[v.algorithm]
+	if newHash == nil {
+		return errNotImplemented
+	}
+	sum, err := base64.StdEncoding.Strict().DecodeString(v.want)
+	if err != nil || len(sum) != newHash().Size() {
+		return invalidRequest("Value for x-amz-checksum-" + strings.ToLower(v.algorithm) + " header is invalid.")
+	}
+	return nil
+}
+
+// verify returns the checksum of the data, unless the client sent another one,
+// possibly in the trailer of the request.
+func (v *checksumVerifier) verify(trailer http.Header) (*Checksum, error) {
+	if v.trailer != "" {
+		v.want = trailer.Get(v.trailer)
+		if err := v.checkValue(); err != nil {
+			return nil, err
+		}
+	}
 	sum := base64.StdEncoding.EncodeToString(v.Sum(nil))
 	if v.want != "" && v.want != sum {
 		return nil, v.badDigest()

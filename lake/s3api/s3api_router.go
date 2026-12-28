@@ -29,6 +29,8 @@ type s3Request struct {
 	Bucket   string    // empty if no route matched
 	Key      string
 	Identity *Identity // nil if authentication is off
+
+	signature *signatureV4 // nil if authentication is off
 }
 
 // handlerFunc serves one S3 operation. If it returns an error before writing

@@ -21,6 +21,7 @@ import (
 const (
 	signV4Algorithm = "AWS4-HMAC-SHA256"
 	unsignedPayload = "UNSIGNED-PAYLOAD"
+	emptySHA256     = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 	iso8601Format   = "20060102T150405Z"
 	maxClockSkew    = 15 * time.Minute
 	maxExpires      = 604800 // seconds: 7 days
@@ -34,6 +35,7 @@ type signatureV4 struct {
 	signedHeaders []string
 	payloadHash   string
 	signature     string
+	key           []byte // set by compute
 }
 
 type credentialScope struct {
@@ -44,11 +46,11 @@ func (s credentialScope) String() string {
 	return s.date + "/" + s.region + "/" + s.service + "/" + s.terminator
 }
 
-// authenticate returns the identity that signed the request.
+// authenticate returns the identity that signed the request, and the signature.
 //
 // It does not compare the body with the payload hash in the signature: a
 // handler that reads the body has to do that.
-func (iam *IdentityAccessManagement) authenticate(r *http.Request, now time.Time) (*Identity, error) {
+func (iam *IdentityAccessManagement) authenticate(r *http.Request, now time.Time) (*Identity, *signatureV4, error) {
 	query := r.URL.Query()
 	presigned := query.Has("X-Amz-Algorithm") || query.Has("X-Amz-Signature")
 	header := r.Header.Get("Authorization")
@@ -57,43 +59,43 @@ func (iam *IdentityAccessManagement) authenticate(r *http.Request, now time.Time
 	var err error
 	switch {
 	case presigned && header != "":
-		return nil, errMultipleAuth
+		return nil, nil, errMultipleAuth
 	case presigned:
 		sig, err = parsePresigned(query, now)
 	case header != "":
 		sig, err = parseAuthorization(r.Header, now)
 	case query.Has("AWSAccessKeyId"): // Signature Version 2, the default of boto3
-		return nil, errUnsupportedAuth
+		return nil, nil, errUnsupportedAuth
 	default:
-		return nil, errAccessDenied
+		return nil, nil, errAccessDenied
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if sig.scope.region != iam.region {
-		return nil, wrongRegion(presigned, sig.scope.region, iam.region)
+		return nil, nil, wrongRegion(presigned, sig.scope.region, iam.region)
 	}
 	// Session tokens belong to temporary credentials, which are not supported.
 	if r.Header.Get("X-Amz-Security-Token") != "" || query.Has("X-Amz-Security-Token") {
-		return nil, errInvalidToken
+		return nil, nil, errInvalidToken
 	}
 	cred, ok := iam.credentials[sig.accessKey]
 	if !ok {
-		return nil, errInvalidAccessKeyID
+		return nil, nil, errInvalidAccessKeyID
 	}
 	// Whoever passes on a signed request must not be able to add to it. For
 	// one, X-Amz-Rdma-Token says which memory the object is written to.
 	for name := range r.Header {
 		name = strings.ToLower(name)
 		if strings.HasPrefix(name, "x-amz-") && !slices.Contains(sig.signedHeaders, name) {
-			return nil, errHeadersNotSigned
+			return nil, nil, errHeadersNotSigned
 		}
 	}
 	if !hmac.Equal([]byte(sig.signature), []byte(sig.compute(r, cred.secretKey))) {
-		return nil, errSignatureDoesNotMatch
+		return nil, nil, errSignatureDoesNotMatch
 	}
-	return cred.identity, nil
+	return cred.identity, sig, nil
 }
 
 // parseAuthorization reads a signature from the request headers:
@@ -189,16 +191,20 @@ func (sig *signatureV4) compute(r *http.Request, secretKey string) string {
 	key := hmacSHA256([]byte("AWS4"+secretKey), sig.scope.date)
 	key = hmacSHA256(key, sig.scope.region)
 	key = hmacSHA256(key, sig.scope.service)
-	key = hmacSHA256(key, sig.scope.terminator)
+	sig.key = hmacSHA256(key, sig.scope.terminator)
 
 	requestHash := sha256.Sum256([]byte(sig.canonicalRequest(r)))
-	stringToSign := strings.Join([]string{
-		signV4Algorithm,
+	return sig.sign(signV4Algorithm, hex.EncodeToString(requestHash[:]))
+}
+
+// sign signs the lines in the scope of sig, whose key must be set.
+func (sig *signatureV4) sign(algorithm string, lines ...string) string {
+	stringToSign := strings.Join(append([]string{
+		algorithm,
 		sig.time.UTC().Format(iso8601Format),
 		sig.scope.String(),
-		hex.EncodeToString(requestHash[:]),
-	}, "\n")
-	return hex.EncodeToString(hmacSHA256(key, stringToSign))
+	}, lines...), "\n")
+	return hex.EncodeToString(hmacSHA256(sig.key, stringToSign))
 }
 
 func (sig *signatureV4) canonicalRequest(r *http.Request) string {
