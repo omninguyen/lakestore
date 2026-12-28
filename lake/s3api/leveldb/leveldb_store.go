@@ -49,9 +49,11 @@ type store struct {
 	// Writes depend on what they read, so those of the same key exclude each
 	// other. Keys share locks, but one for all would mean that LevelDB cannot
 	// write to the disk once for several of them.
-	locks   [1024]sync.Mutex
+	keys [1024]sync.Mutex
+	// Creating and deleting a bucket excludes all writes to it, too. These are
+	// always locked before those of keys.
+	buckets [1024]sync.RWMutex
 	seed    maphash.Seed
-	buckets sync.Mutex // for their creation
 }
 
 // LevelDB does not wait for the disk by default.
@@ -90,12 +92,21 @@ func (s *store) Close() error {
 	return errors.Join(s.db.Close(), s.storage.Close())
 }
 
-// lock excludes other writes to an object and its uploads until unlock is
-// called.
+// lock excludes other writes to an object and its uploads, and the creation and
+// deletion of its bucket, until unlock is called.
 func (s *store) lock(bucket, key string) (unlock func()) {
-	mu := &s.locks[maphash.String(s.seed, objectName(bucket, key))%uint64(len(s.locks))]
-	mu.Lock()
-	return mu.Unlock
+	bucketLock := s.bucketLock(bucket)
+	keyLock := &s.keys[maphash.String(s.seed, objectName(bucket, key))%uint64(len(s.keys))]
+	bucketLock.RLock()
+	keyLock.Lock()
+	return func() {
+		keyLock.Unlock()
+		bucketLock.RUnlock()
+	}
+}
+
+func (s *store) bucketLock(bucket string) *sync.RWMutex {
+	return &s.buckets[maphash.String(s.seed, bucket)%uint64(len(s.buckets))]
 }
 
 func bucketKey(bucket string) []byte {
@@ -144,8 +155,9 @@ func (s *store) CreateBucket(_ context.Context, bucket string) error {
 	}
 	// Not a LevelDB transaction: those are slow, and one that fails can block
 	// all later writes.
-	s.buckets.Lock()
-	defer s.buckets.Unlock()
+	lock := s.bucketLock(bucket)
+	lock.Lock()
+	defer lock.Unlock()
 	switch err := s.checkBucket(bucket); err {
 	case nil:
 		return s3api.ErrBucketAlreadyOwnedByYou
@@ -154,6 +166,43 @@ func (s *store) CreateBucket(_ context.Context, bucket string) error {
 		return err
 	}
 	return s.db.Put(bucketKey(bucket), value, durable)
+}
+
+// uploadsPerBatch keeps the batches of DeleteBucket small.
+const uploadsPerBatch = 100
+
+func (s *store) DeleteBucket(ctx context.Context, bucket string) error {
+	lock := s.bucketLock(bucket)
+	lock.Lock()
+	defer lock.Unlock()
+	switch objects, err := s.ListObjects(ctx, bucket, s3api.ListQuery{Limit: 1}); {
+	case err != nil:
+		return err
+	case len(objects) > 0:
+		return s3api.ErrBucketNotEmpty
+	}
+	batch := new(leveldb.Batch)
+	for after, afterID := "", ""; ; {
+		uploads, err := s.ListUploads(ctx, bucket, s3api.ListQuery{After: after, Limit: uploadsPerBatch}, afterID)
+		if err != nil {
+			return err
+		}
+		for _, upload := range uploads {
+			after, afterID = upload.Key, upload.UploadID
+			if err := s.abortUpload(batch, bucket, upload.Key, upload.UploadID); err != nil {
+				return err
+			}
+		}
+		if len(uploads) < uploadsPerBatch {
+			break
+		}
+		if err := s.db.Write(batch, durable); err != nil {
+			return err
+		}
+		batch.Reset()
+	}
+	batch.Delete(bucketKey(bucket))
+	return s.db.Write(batch, durable)
 }
 
 func (s *store) GetBucket(_ context.Context, bucket string) (*s3api.BucketMetadata, error) {
@@ -178,10 +227,10 @@ func (s *store) DeleteObject(_ context.Context, bucket, key string, check func(c
 
 // writeObject replaces the object with this key, or removes it if object is nil.
 func (s *store) writeObject(bucket, key string, object *s3api.ObjectMetadata, check func(current *s3api.ObjectMetadata) error) error {
+	defer s.lock(bucket, key)()
 	if err := s.checkBucket(bucket); err != nil {
 		return err
 	}
-	defer s.lock(bucket, key)()
 	current, err := s.currentObject(bucket, key)
 	if err != nil {
 		return err
@@ -229,6 +278,7 @@ func (s *store) GetObject(_ context.Context, bucket, key string) (*s3api.ObjectM
 }
 
 func (s *store) CreateUpload(_ context.Context, bucket, key, uploadID string, upload *s3api.UploadMetadata) error {
+	defer s.lock(bucket, key)()
 	if err := s.checkBucket(bucket); err != nil {
 		return err
 	}
@@ -304,15 +354,20 @@ func (s *store) AbortUpload(ctx context.Context, bucket, key, uploadID string) e
 	if _, err := s.GetUpload(ctx, bucket, key, uploadID); err != nil {
 		return err
 	}
+	batch := new(leveldb.Batch)
+	if err := s.abortUpload(batch, bucket, key, uploadID); err != nil {
+		return err
+	}
+	return s.db.Write(batch, durable)
+}
+
+// abortUpload adds to a batch what removes an upload and all its parts.
+func (s *store) abortUpload(batch *leveldb.Batch, bucket, key, uploadID string) error {
 	parts, err := s.listParts(uploadID, 0, 1)
 	if err != nil {
 		return err
 	}
-	batch := new(leveldb.Batch)
-	if err := endUpload(batch, bucket, key, uploadID, len(parts) > 0); err != nil {
-		return err
-	}
-	return s.db.Write(batch, durable)
+	return endUpload(batch, bucket, key, uploadID, len(parts) > 0)
 }
 
 func (s *store) ListParts(ctx context.Context, bucket, key, uploadID string, after, limit int) ([]*s3api.PartMetadata, error) {

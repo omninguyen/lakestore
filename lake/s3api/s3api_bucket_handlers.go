@@ -69,6 +69,22 @@ func (s3a *S3ApiServer) CreateBucketHandler(w http.ResponseWriter, r *s3Request)
 	return nil
 }
 
+// DeleteBucketHandler serves DeleteBucket. Multipart uploads in progress do not
+// keep a bucket: the API reference says so of objects, and of uploads only in
+// directory buckets.
+//
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteBucket.html
+func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *s3Request) error {
+	if err := checkPutHeaders(r.Header); err != nil {
+		return err
+	}
+	if err := s3a.metadata.DeleteBucket(r.Context(), r.Bucket); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
 // HeadBucketHandler serves HeadBucket.
 //
 // https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadBucket.html

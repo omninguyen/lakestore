@@ -24,6 +24,7 @@ var (
 	errAccessControlListNotSupported = &s3Error{"AccessControlListNotSupported", "The bucket does not allow ACLs.", http.StatusBadRequest}
 	errBadDigest                     = &s3Error{"BadDigest", "The Content-MD5 you specified did not match what we received.", http.StatusBadRequest}
 	ErrBucketAlreadyOwnedByYou       = &s3Error{"BucketAlreadyOwnedByYou", "The bucket you tried to create already exists, and you own it.", http.StatusConflict}
+	ErrBucketNotEmpty                = &s3Error{"BucketNotEmpty", "The bucket you tried to delete is not empty.", http.StatusConflict}
 	errContentSHA256Mismatch         = &s3Error{"XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.", http.StatusBadRequest}
 	errEntityTooSmall                = &s3Error{"EntityTooSmall", "Your proposed upload is smaller than the minimum allowed object size. Each part must be at least 5 MB in size, except the last part.", http.StatusBadRequest}
 	errEntityTooLarge                = &s3Error{"EntityTooLarge", "Your proposed upload exceeds the maximum allowed object size.", http.StatusBadRequest}
