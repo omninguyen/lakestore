@@ -39,10 +39,9 @@ func (g *testGateway) createUpload(t *testing.T, headers ...string) string {
 
 // upload returns what the store has of the upload that a query names.
 func (g *testGateway) upload(query string) *memoryUpload {
-	store := g.store.(*memoryStore)
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	return store.uploads[[3]string{"bkt", "new", strings.TrimPrefix(query, "uploadId=")}]
+	g.store.mu.Lock()
+	defer g.store.mu.Unlock()
+	return g.store.uploads[[3]string{"bkt", "new", strings.TrimPrefix(query, "uploadId=")}]
 }
 
 func TestCreateMultipartUpload(t *testing.T) {
@@ -143,8 +142,8 @@ func TestUploadPart(t *testing.T) {
 		if resp.Header.Get("ETag") != `"`+md5Hex(data)+`"` || resp.Header.Get("x-amz-checksum-crc64nvme") != part.Checksum.Value {
 			t.Errorf("part %d: response %v", tt.number, resp.Header)
 		}
-		if volume.stored() != tt.files {
-			t.Errorf("part %d: %d files, want %d", tt.number, volume.stored(), tt.files)
+		if left := g.filesLeft(t, volume); left != tt.files {
+			t.Errorf("part %d: %d files, want %d", tt.number, left, tt.files)
 		}
 	}
 	if len(g.upload(query).parts) != 3 {
@@ -157,8 +156,8 @@ func TestUploadPart(t *testing.T) {
 	if resp, body := g.send(t, "DELETE", "/bkt/new?"+query, ""); resp.StatusCode != http.StatusNoContent || body != "" {
 		t.Errorf("abort: status %d, %s", resp.StatusCode, body)
 	}
-	if volume.stored() != 0 {
-		t.Errorf("%d files are left", volume.stored())
+	if left := g.filesLeft(t, volume); left != 0 {
+		t.Errorf("%d files are left", left)
 	}
 	resp, body := g.send(t, "DELETE", "/bkt/new?"+query, "")
 	checkPut(t, "abort again", resp, body, "NoSuchUpload")
@@ -231,7 +230,7 @@ func TestUploadPartRefused(t *testing.T) {
 	}
 	resp, body := g.sendRaw(t, "PUT /bkt/new?partNumber=1&"+query+" HTTP/1.1\r\nHost: h\r\nContent-Length: 5368709121\r\n\r\n", false)
 	checkPut(t, "too large", resp, body, "EntityTooLarge")
-	if parts := g.upload(query).parts; len(parts) != 0 || volume.stored() != 0 {
+	if parts := g.upload(query).parts; len(parts) != 0 || g.filesLeft(t, volume) != 0 {
 		t.Errorf("stored %v, %d files", parts, volume.stored())
 	}
 	if resp, body := g.send(t, "DELETE", "/bkt/new?uploadId=../x", ""); !strings.Contains(body, "NoSuchUpload") {
@@ -248,9 +247,8 @@ type partHook struct {
 	after func(error) error
 }
 
-func (s partHook) PutPart(ctx context.Context, bucket, key, uploadID string, part *PartMetadata) (*PartMetadata, error) {
-	replaced, err := s.MetadataStore.PutPart(ctx, bucket, key, uploadID, part)
-	return replaced, s.after(err)
+func (s partHook) PutPart(ctx context.Context, bucket, key, uploadID string, part *PartMetadata) error {
+	return s.after(s.MetadataStore.PutPart(ctx, bucket, key, uploadID, part))
 }
 
 func TestUploadPartCommit(t *testing.T) {
@@ -263,8 +261,8 @@ func TestUploadPartCommit(t *testing.T) {
 	query = g.createUpload(t)
 	resp, body := g.put(t, "/bkt/new?partNumber=1&"+query, "data")
 	checkPut(t, "aborted meanwhile", resp, body, "NoSuchUpload")
-	if volume.stored() != 0 {
-		t.Errorf("%d files are left after the upload was aborted", volume.stored())
+	if left := g.filesLeft(t, volume); left != 0 {
+		t.Errorf("%d files are left after the upload was aborted", left)
 	}
 
 	volume.fail = nil
@@ -273,7 +271,7 @@ func TestUploadPartCommit(t *testing.T) {
 	g.Config.Handler = s3a.newRouter()
 	resp, body = g.put(t, "/bkt/new?partNumber=1&"+query, "data")
 	checkPut(t, "unknown outcome", resp, body, "InternalError")
-	if g.upload(query).parts[1] == nil || volume.stored() != 1 {
+	if g.upload(query).parts[1] == nil || g.filesLeft(t, volume) != 1 {
 		t.Errorf("the part lost its data: %d files", volume.stored())
 	}
 }
@@ -344,7 +342,7 @@ func TestMultipartUploadSDK(t *testing.T) {
 		t.Errorf("UploadPart: %+v, %v", part, err)
 	}
 	abort := &s3.AbortMultipartUploadInput{Bucket: bucket, Key: key, UploadId: upload.UploadId}
-	if _, err := client.AbortMultipartUpload(t.Context(), abort); err != nil || volume.stored() != 0 {
+	if _, err := client.AbortMultipartUpload(t.Context(), abort); err != nil || g.filesLeft(t, volume) != 0 {
 		t.Errorf("AbortMultipartUpload: %v, %d files are left", err, volume.stored())
 	}
 	var missing *types.NoSuchUpload
@@ -444,8 +442,8 @@ func TestCompleteMultipartUpload(t *testing.T) {
 		if result.Checksum.XMLName.Local != "Checksum"+algorithm || result.Checksum.Value != tt.want || result.ChecksumType != cmp.Or(tt.kind, "FULL_OBJECT") {
 			t.Errorf("%s: %s, want the checksum %s", name, body, tt.want)
 		}
-		if volume.stored() != files-1 {
-			t.Errorf("%s: %d files, there were %d with the part that is not listed", name, volume.stored(), files)
+		if left := g.filesLeft(t, volume); left != files-1 {
+			t.Errorf("%s: %d files, there were %d with the part that is not listed", name, left, files)
 		}
 
 		resp, body = g.send(t, "GET", "/bkt/new", "", "x-amz-checksum-mode", "ENABLED")
@@ -585,8 +583,8 @@ func TestCompleteUnknownOutcome(t *testing.T) {
 	g.Config.Handler = s3a.newRouter()
 	resp, body := g.complete(t, query, list)
 	checkPut(t, "unknown outcome", resp, body, "InternalError")
-	if volume.stored() != 2 {
-		t.Errorf("%d files", volume.stored())
+	if left := g.filesLeft(t, volume); left != 1 {
+		t.Errorf("%d files, want that of the listed part", left)
 	}
 	resp, body = g.complete(t, query, list)
 	checkCompleted(t, "again", resp, body)

@@ -167,13 +167,9 @@ func (s3a *S3ApiServer) UploadPartHandler(w http.ResponseWriter, r *s3Request) e
 	if sum != nil {
 		part.Checksum = &Checksum{Algorithm: algorithm, Value: base64.StdEncoding.EncodeToString(sum.Sum(nil))}
 	}
-	replaced, err := s3a.metadata.PutPart(r.Context(), r.Bucket, r.Key, uploadID, part)
-	if err != nil {
+	if err := s3a.metadata.PutPart(r.Context(), r.Bucket, r.Key, uploadID, part); err != nil {
 		s3a.discardRefused(r, part.Chunks, err)
 		return err
-	}
-	if replaced != nil {
-		s3a.discardChunks(r, replaced.Chunks)
 	}
 	w.Header().Set("ETag", `"`+part.ETag+`"`)
 	w.Header().Set("x-amz-checksum-"+strings.ToLower(verified.Algorithm), verified.Value)
@@ -276,7 +272,6 @@ func (s3a *S3ApiServer) completeUpload(r *s3Request, uploadID string, list []com
 		return nil, err
 	}
 	var object *ObjectMetadata
-	var unused []Chunk
 	err = s3a.metadata.CompleteUpload(r.Context(), r.Bucket, r.Key, uploadID, func(parts []*PartMetadata, current *ObjectMetadata) (*ObjectMetadata, error) {
 		if check != nil {
 			if err := check(current); err != nil {
@@ -286,15 +281,6 @@ func (s3a *S3ApiServer) completeUpload(r *s3Request, uploadID string, list []com
 		used, err := selectParts(upload, parts, list)
 		if err != nil {
 			return nil, err
-		}
-		unused = nil
-		rest := used
-		for _, part := range parts { // both are in the order of the numbers
-			if len(rest) > 0 && rest[0] == part {
-				rest = rest[1:]
-			} else {
-				unused = append(unused, part.Chunks...)
-			}
 		}
 		object, err = joinParts(r.Header, upload, used)
 		if err != nil {
@@ -306,7 +292,6 @@ func (s3a *S3ApiServer) completeUpload(r *s3Request, uploadID string, list []com
 	if err != nil {
 		return nil, err
 	}
-	s3a.discardChunks(r, unused)
 	return object, nil
 }
 
@@ -441,15 +426,9 @@ func (s3a *S3ApiServer) AbortMultipartUploadHandler(w http.ResponseWriter, r *s3
 	if err != nil {
 		return err
 	}
-	parts, err := s3a.metadata.AbortUpload(r.Context(), r.Bucket, r.Key, uploadID)
-	if err != nil {
+	if err := s3a.metadata.AbortUpload(r.Context(), r.Bucket, r.Key, uploadID); err != nil {
 		return err
 	}
-	var chunks []Chunk
-	for _, part := range parts {
-		chunks = append(chunks, part.Chunks...)
-	}
-	s3a.discardChunks(r, chunks)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

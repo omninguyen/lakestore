@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
@@ -131,10 +132,9 @@ func (r *s3Request) uploadedData(w http.ResponseWriter, algorithm string) (*uplo
 }
 
 // storeData stores the data of a request on the volume servers and verifies it.
-// If that fails, nothing is stored.
 func (s3a *S3ApiServer) storeData(r *s3Request, data *uploadedData) (*PartMetadata, error) {
 	md5Sum := md5.New()
-	chunks, err := s3a.volumes.upload(r.Context(), io.TeeReader(data, io.MultiWriter(md5Sum, data.checksum)), data.size)
+	chunks, unused, err := s3a.volumes.upload(r.Context(), io.TeeReader(data, io.MultiWriter(md5Sum, data.checksum)), data.size)
 	if err == nil {
 		// Only at its end does the body tell whether it is right.
 		if _, err = io.ReadFull(data, make([]byte, 1)); err == io.EOF {
@@ -151,7 +151,10 @@ func (s3a *S3ApiServer) storeData(r *s3Request, data *uploadedData) (*PartMetada
 		checksum, err = data.checksum.verify(r.Trailer)
 	}
 	if err != nil {
-		s3a.discardChunks(r, chunks)
+		unused = append(unused, chunks...)
+	}
+	s3a.discardChunks(r, unused)
+	if err != nil {
 		return nil, err
 	}
 	return &PartMetadata{
@@ -163,7 +166,7 @@ func (s3a *S3ApiServer) storeData(r *s3Request, data *uploadedData) (*PartMetada
 	}, nil
 }
 
-// discardRefused deletes data whose metadata could not be written. After an
+// discardRefused discards data whose metadata could not be written. After an
 // error that is not from S3, the metadata may be there and needs the data.
 func (s3a *S3ApiServer) discardRefused(r *s3Request, chunks []Chunk, err error) {
 	if refused := new(s3Error); errors.As(err, &refused) {
@@ -171,10 +174,14 @@ func (s3a *S3ApiServer) discardRefused(r *s3Request, chunks []Chunk, err error) 
 	}
 }
 
-// discardChunks deletes data that nothing refers to.
+// discardChunks has chunks deleted that nothing refers to, even if the client is
+// gone.
 func (s3a *S3ApiServer) discardChunks(r *s3Request, chunks []Chunk) {
-	if err := s3a.volumes.discard(r.Context(), chunks); err != nil {
-		s3a.log.Warn("unused data is left behind", "request_id", r.ID, "error", err)
+	if len(chunks) == 0 {
+		return
+	}
+	if err := s3a.metadata.AddGarbage(context.WithoutCancel(r.Context()), NewGarbage(chunks)); err != nil {
+		s3a.log.Error("unused data is left behind", "request_id", r.ID, "chunks", chunks, "error", err)
 	}
 }
 

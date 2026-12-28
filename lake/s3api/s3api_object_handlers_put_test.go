@@ -98,10 +98,13 @@ func TestPutObjectSizes(t *testing.T) {
 		if resp, got := g.do(t, "GET", "/bkt/new"); got != data || resp.Header.Get("Content-Type") != "binary/octet-stream" {
 			t.Errorf("%d bytes: got %d other bytes, %v", tt.size, len(got), resp.Header)
 		}
-		files += tt.chunks // those of the replaced objects stay
+		files += tt.chunks
 	}
 	if volume.stored() != files || volume.uploads != files {
 		t.Errorf("%d files after %d uploads, want %d", volume.stored(), volume.uploads, files)
+	}
+	if left := g.filesLeft(t, volume); left != 7 {
+		t.Errorf("%d files are left with those of the last object", left)
 	}
 	if volume.most < 2 || volume.most > parallelUploads {
 		t.Errorf("%d uploads at the same time", volume.most)
@@ -261,8 +264,8 @@ func TestPutObjectRefused(t *testing.T) {
 	resp, body = g.put(t, "/other/new", "data")
 	checkPut(t, "missing bucket", resp, body, "NoSuchBucket")
 
-	if volume.stored() != 0 {
-		t.Errorf("%d files are left", volume.stored())
+	if left := g.filesLeft(t, volume); left != 0 {
+		t.Errorf("%d files are left", left)
 	}
 	if _, body := g.do(t, "GET", "/bkt/key"); body != testData {
 		t.Errorf("the object is now %q", body)
@@ -325,8 +328,8 @@ func TestPutObjectLength(t *testing.T) {
 		resp, body := g.sendRaw(t, start+tt.rest, tt.hangUp)
 		checkPut(t, tt.name, resp, body, tt.code)
 	}
-	if volume.stored() != 0 {
-		t.Errorf("%d files are left", volume.stored())
+	if left := g.filesLeft(t, volume); left != 0 {
+		t.Errorf("%d files are left", left)
 	}
 	if _, body := g.do(t, "GET", "/bkt/key"); body != testData {
 		t.Errorf("the object is now %q", body)
@@ -374,7 +377,7 @@ func TestPutObjectRetries(t *testing.T) {
 			if _, got := g.do(t, "GET", "/bkt/new"); got != data {
 				t.Errorf("got %d other bytes", len(got))
 			}
-			if bad != nil && bad.stored() != 0 {
+			if bad != nil && (bad.stored() == 0 || g.filesLeft(t, bad) != 0) {
 				t.Errorf("%d files are left on the bad server", bad.stored())
 			}
 			if good.stored() == 0 {
@@ -411,8 +414,8 @@ func TestPutObjectStorageFails(t *testing.T) {
 			}
 			resp, body := g.put(t, "/bkt/key", data)
 			checkPut(t, name, resp, body, tt.code)
-			if volume.stored() != 0 {
-				t.Errorf("%d files are left", volume.stored())
+			if left := g.filesLeft(t, volume); left != 0 {
+				t.Errorf("%d files are left", left)
 			}
 			if _, body := g.do(t, "GET", "/bkt/key"); body != testData {
 				t.Errorf("the object is now %d bytes", len(body))
@@ -427,7 +430,7 @@ func TestPutObjectStorageFails(t *testing.T) {
 
 func TestPutObjectMasterDown(t *testing.T) {
 	setForTest(t, &retryDelay, time.Millisecond)
-	_, err := newVolumeClient(closedServer()).upload(t.Context(), strings.NewReader("data"), 4)
+	_, _, err := newVolumeClient(closedServer()).upload(t.Context(), strings.NewReader("data"), 4)
 	if !errors.Is(err, errServiceUnavailable) {
 		t.Error(err)
 	}
@@ -437,8 +440,7 @@ type readerFunc func(p []byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
-// Uploads that are under way when the client leaves must not leave files
-// behind either.
+// Files that are being written when the client leaves must not be forgotten.
 func TestUploadCanceled(t *testing.T) {
 	f := newFakeSeaweed(t)
 	volume := f.addVolume(t, "7", nil)
@@ -446,7 +448,7 @@ func TestUploadCanceled(t *testing.T) {
 	c := newTestVolumeClient(f.master)
 	ctx, cancel := context.WithCancel(t.Context())
 	read := 0
-	chunks, err := c.upload(ctx, readerFunc(func(p []byte) (int, error) {
+	chunks, unused, err := c.upload(ctx, readerFunc(func(p []byte) (int, error) {
 		if read += len(p); read == 3*testChunkSize {
 			time.Sleep(volume.delay / 2) // the data of the first two has arrived
 			cancel()
@@ -456,12 +458,9 @@ func TestUploadCanceled(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || read != 3*testChunkSize {
 		t.Errorf("upload: %v after %d bytes", err, read)
 	}
-	if err := c.discard(ctx, chunks); err != nil {
-		t.Errorf("discard: %v", err)
-	}
 	time.Sleep(2 * volume.delay)
-	if volume.uploads < 2 || volume.stored() != 0 {
-		t.Errorf("%d files are left of %d", volume.stored(), volume.uploads)
+	if volume.uploads < 2 || len(chunks)+len(unused) != volume.stored() {
+		t.Errorf("%d chunks and %d unused, but %d files of %d", len(chunks), len(unused), volume.stored(), volume.uploads)
 	}
 }
 
@@ -509,8 +508,8 @@ func TestPutObjectCommit(t *testing.T) {
 		g.replaceStore(t, func(put func() error) error { return tt.put(g.store, put) })
 		resp, body := g.put(t, "/bkt/new", "data", "If-None-Match", "*")
 		checkPut(t, tt.name, resp, body, tt.code)
-		if volume.stored() != tt.files {
-			t.Errorf("%s: %d files are left, want %d", tt.name, volume.stored(), tt.files)
+		if left := g.filesLeft(t, volume); left != tt.files {
+			t.Errorf("%s: %d files are left, want %d", tt.name, left, tt.files)
 		}
 	}
 }

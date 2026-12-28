@@ -18,6 +18,10 @@ import (
 // S3 is strongly consistent, so every store must be: once a write returns, it
 // survives a crash and all gateways see it. Keys are arbitrary UTF-8 and differ
 // if any byte does.
+//
+// Chunks belong to one object or part each. When a write removes or replaces
+// their owner, the store keeps them as garbage, in the same write: otherwise
+// nothing would know of them after a crash, and they would never be deleted.
 type MetadataStore interface {
 	// CreateBucket adds a bucket. It returns ErrBucketAlreadyOwnedByYou if the
 	// bucket exists.
@@ -42,13 +46,12 @@ type MetadataStore interface {
 	// GetUpload returns ErrNoSuchBucket or ErrNoSuchUpload if there is no such
 	// upload, and so do the methods below.
 	GetUpload(ctx context.Context, bucket, key, uploadID string) (*UploadMetadata, error)
-	// PutPart adds a part to an upload. It returns the part with the same
-	// number that this one replaces, or nil. Once an upload has ended, no part
-	// can be added to it.
+	// PutPart adds a part to an upload, or replaces the one with the same
+	// number. Once an upload has ended, no part can be added to it.
 	//
 	// After an error other than those of GetUpload, the part may have been
 	// written.
-	PutPart(ctx context.Context, bucket, key, uploadID string, part *PartMetadata) (replaced *PartMetadata, err error)
+	PutPart(ctx context.Context, bucket, key, uploadID string, part *PartMetadata) error
 	// CompleteUpload removes an upload and all its parts, and adds the object
 	// that complete returns, or replaces the one with the same key. It does all
 	// of it or nothing.
@@ -61,11 +64,21 @@ type MetadataStore interface {
 	// After an error other than those of GetUpload and from complete, the
 	// object may have been written.
 	CompleteUpload(ctx context.Context, bucket, key, uploadID string, complete func(parts []*PartMetadata, current *ObjectMetadata) (*ObjectMetadata, error)) error
-	// AbortUpload removes an upload and all its parts, and returns the parts.
-	AbortUpload(ctx context.Context, bucket, key, uploadID string) ([]*PartMetadata, error)
+	// AbortUpload removes an upload and all its parts.
+	AbortUpload(ctx context.Context, bucket, key, uploadID string) error
 	// ListParts returns the parts with numbers above after in the order of their
 	// numbers, but no more than limit, which is not 0.
 	ListParts(ctx context.Context, bucket, key, uploadID string, after, limit int) ([]*PartMetadata, error)
+
+	// AddGarbage keeps chunks that never got an owner.
+	AddGarbage(ctx context.Context, garbage *Garbage) error
+	// ListGarbage returns garbage that is due at a time, from the one after
+	// the ID after, or from the start if that is empty. It stops when it has
+	// limit chunks. The result is empty when there is no more.
+	ListGarbage(ctx context.Context, due time.Time, after string, limit int) ([]*Garbage, error)
+	// UpdateGarbage replaces garbage that ListGarbage returned, and removes
+	// that which has no chunks any more. What is gone already stays gone.
+	UpdateGarbage(ctx context.Context, garbage []*Garbage) error
 	Close() error
 }
 
@@ -120,6 +133,36 @@ type PartMetadata struct {
 type Chunk struct {
 	FileID string `json:"fid"`
 	Size   int64  `json:"size"`
+}
+
+// Garbage is chunks that nothing refers to, stored as JSON too.
+type Garbage struct {
+	ID       string    `json:"-"`                  // set by ListGarbage
+	Due      time.Time `json:"due"`                // when to delete the chunks
+	Attempts int       `json:"attempts,omitempty"` // how often that has failed
+	Chunks   []Chunk   `json:"chunks,omitempty"`
+}
+
+// NewGarbage returns garbage that has just lost its owner, or never had one.
+func NewGarbage(chunks []Chunk) *Garbage {
+	return &Garbage{Due: time.Now().Add(garbageDelay).UTC(), Chunks: chunks}
+}
+
+// SplitParts splits the parts of an upload into those whose data its object has,
+// and those whose data is garbage. Parts without data count as used.
+func SplitParts(parts []*PartMetadata, object *ObjectMetadata) (used, unused []*PartMetadata) {
+	inObject := make(map[string]bool, len(object.Chunks))
+	for _, chunk := range object.Chunks {
+		inObject[chunk.FileID] = true
+	}
+	for _, part := range parts {
+		if len(part.Chunks) == 0 || inObject[part.Chunks[0].FileID] {
+			used = append(used, part)
+		} else {
+			unused = append(unused, part)
+		}
+	}
+	return used, unused
 }
 
 // BucketMetadata is what the gateway knows about a bucket, stored as JSON too.
@@ -201,9 +244,9 @@ func (s checkedStore) CreateUpload(ctx context.Context, bucket, key, uploadID st
 	return s.MetadataStore.CreateUpload(ctx, bucket, key, uploadID, upload)
 }
 
-func (s checkedStore) PutPart(ctx context.Context, bucket, key, uploadID string, part *PartMetadata) (*PartMetadata, error) {
+func (s checkedStore) PutPart(ctx context.Context, bucket, key, uploadID string, part *PartMetadata) error {
 	if err := checkChunks(part.Chunks, part.Size); err != nil {
-		return nil, err
+		return err
 	}
 	return s.MetadataStore.PutPart(ctx, bucket, key, uploadID, part)
 }

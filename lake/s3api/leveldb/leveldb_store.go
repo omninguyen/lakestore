@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"strings"
 	"sync"
@@ -45,8 +46,12 @@ func init() {
 type store struct {
 	storage storage.Storage
 	db      *leveldb.DB
-	mu      sync.RWMutex // writes that depend on what they read exclude all others
-	parts   sync.Mutex   // except those of parts, which only exclude each other
+	// Writes depend on what they read, so those of the same key exclude each
+	// other. Keys share locks, but one for all would mean that LevelDB cannot
+	// write to the disk once for several of them.
+	locks   [1024]sync.Mutex
+	seed    maphash.Seed
+	buckets sync.Mutex // for their creation
 }
 
 // LevelDB does not wait for the disk by default.
@@ -78,20 +83,32 @@ func newStore(files storage.Storage) (*store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &store{storage: files, db: db}, nil
+	return &store{storage: files, db: db, seed: maphash.MakeSeed()}, nil
 }
 
 func (s *store) Close() error {
 	return errors.Join(s.db.Close(), s.storage.Close())
 }
 
+// lock excludes other writes to an object and its uploads until unlock is
+// called.
+func (s *store) lock(bucket, key string) (unlock func()) {
+	mu := &s.locks[maphash.String(s.seed, objectName(bucket, key))%uint64(len(s.locks))]
+	mu.Lock()
+	return mu.Unlock
+}
+
 func bucketKey(bucket string) []byte {
 	return []byte("bucket/" + bucket)
 }
 
-// objectKey is unambiguous because bucket names cannot contain a slash.
+// objectName is unambiguous because bucket names cannot contain a slash.
+func objectName(bucket, key string) string {
+	return bucket + "/" + key
+}
+
 func objectKey(bucket, key string) []byte {
-	return []byte("object/" + bucket + "/" + key)
+	return []byte("object/" + objectName(bucket, key))
 }
 
 // uploadKey sorts by key and then by upload ID, which has only hex digits.
@@ -103,6 +120,11 @@ func partKey(uploadID string, number int) []byte {
 	return fmt.Appendf(nil, "part/%s/%05d", uploadID, number)
 }
 
+// garbageKey sorts by when the garbage is due.
+func garbageKey(due time.Time, id string) []byte {
+	return fmt.Appendf(nil, "garbage/%013d/%s", due.UnixMilli(), id)
+}
+
 func (s *store) CreateBucket(_ context.Context, bucket string) error {
 	value, err := json.Marshal(s3api.BucketMetadata{Created: time.Now().UTC()})
 	if err != nil {
@@ -110,8 +132,8 @@ func (s *store) CreateBucket(_ context.Context, bucket string) error {
 	}
 	// Not a LevelDB transaction: those are slow, and one that fails can block
 	// all later writes.
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.buckets.Lock()
+	defer s.buckets.Unlock()
 	switch err := s.checkBucket(bucket); err {
 	case nil:
 		return s3api.ErrBucketAlreadyOwnedByYou
@@ -122,33 +144,45 @@ func (s *store) CreateBucket(_ context.Context, bucket string) error {
 	return s.db.Put(bucketKey(bucket), value, durable)
 }
 
-func (s *store) PutObject(ctx context.Context, bucket, key string, object *s3api.ObjectMetadata, check func(current *s3api.ObjectMetadata) error) error {
+func (s *store) PutObject(_ context.Context, bucket, key string, object *s3api.ObjectMetadata, check func(current *s3api.ObjectMetadata) error) error {
 	if err := s.checkBucket(bucket); err != nil {
 		return err
 	}
-	value, err := json.Marshal(object)
+	defer s.lock(bucket, key)()
+	current, err := s.currentObject(bucket, key)
 	if err != nil {
 		return err
 	}
-	if check == nil {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-	} else {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		current, err := s.GetObject(ctx, bucket, key)
-		if err != nil && err != s3api.ErrNoSuchKey {
-			return err
-		}
+	if check != nil {
 		if err := check(current); err != nil {
 			return err
 		}
 	}
-	return s.db.Put(objectKey(bucket, key), value, durable)
+	batch := new(leveldb.Batch)
+	if err := replaceObject(batch, bucket, key, current, object); err != nil {
+		return err
+	}
+	return s.db.Write(batch, durable)
+}
+
+// currentObject returns nil if there is no object with this key.
+func (s *store) currentObject(bucket, key string) (*s3api.ObjectMetadata, error) {
+	return get[s3api.ObjectMetadata](s, objectKey(bucket, key))
+}
+
+// replaceObject adds an object to a batch, and the chunks of the current one,
+// if there is any, as garbage.
+func replaceObject(batch *leveldb.Batch, bucket, key string, current, object *s3api.ObjectMetadata) error {
+	if current != nil {
+		if err := putGarbage(batch, s3api.NewGarbage(current.Chunks)); err != nil {
+			return err
+		}
+	}
+	return put(batch, objectKey(bucket, key), object)
 }
 
 func (s *store) GetObject(_ context.Context, bucket, key string) (*s3api.ObjectMetadata, error) {
-	object, err := get[s3api.ObjectMetadata](s, objectKey(bucket, key))
+	object, err := s.currentObject(bucket, key)
 	if err == nil && object == nil {
 		err = cmp.Or(s.checkBucket(bucket), error(s3api.ErrNoSuchKey))
 	}
@@ -174,31 +208,29 @@ func (s *store) GetUpload(_ context.Context, bucket, key, uploadID string) (*s3a
 	return upload, err
 }
 
-func (s *store) PutPart(ctx context.Context, bucket, key, uploadID string, part *s3api.PartMetadata) (*s3api.PartMetadata, error) {
-	value, err := json.Marshal(part)
-	if err != nil {
-		return nil, err
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	s.parts.Lock()
-	defer s.parts.Unlock()
+func (s *store) PutPart(ctx context.Context, bucket, key, uploadID string, part *s3api.PartMetadata) error {
+	defer s.lock(bucket, key)()
 	if _, err := s.GetUpload(ctx, bucket, key, uploadID); err != nil {
-		return nil, err
+		return err
 	}
 	replaced, err := get[s3api.PartMetadata](s, partKey(uploadID, part.Number))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := s.db.Put(partKey(uploadID, part.Number), value, durable); err != nil {
-		return nil, err
+	batch := new(leveldb.Batch)
+	if replaced != nil {
+		if err := putGarbage(batch, s3api.NewGarbage(replaced.Chunks)); err != nil {
+			return err
+		}
 	}
-	return replaced, nil
+	if err := put(batch, partKey(uploadID, part.Number), part); err != nil {
+		return err
+	}
+	return s.db.Write(batch, durable)
 }
 
 func (s *store) CompleteUpload(ctx context.Context, bucket, key, uploadID string, complete func([]*s3api.PartMetadata, *s3api.ObjectMetadata) (*s3api.ObjectMetadata, error)) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lock(bucket, key)()
 	if _, err := s.GetUpload(ctx, bucket, key, uploadID); err != nil {
 		return err
 	}
@@ -206,37 +238,42 @@ func (s *store) CompleteUpload(ctx context.Context, bucket, key, uploadID string
 	if err != nil {
 		return err
 	}
-	current, err := s.GetObject(ctx, bucket, key)
-	if err != nil && err != s3api.ErrNoSuchKey {
+	current, err := s.currentObject(bucket, key)
+	if err != nil {
 		return err
 	}
 	object, err := complete(parts, current)
 	if err != nil {
 		return err
 	}
-	value, err := json.Marshal(object)
-	if err != nil {
+	batch := new(leveldb.Batch)
+	used, unused := s3api.SplitParts(parts, object)
+	for _, part := range used {
+		batch.Delete(partKey(uploadID, part.Number))
+	}
+	if err := endUpload(batch, bucket, key, uploadID, len(unused) > 0); err != nil {
 		return err
 	}
-	batch := endUpload(bucket, key, uploadID, parts)
-	batch.Put(objectKey(bucket, key), value)
+	if err := replaceObject(batch, bucket, key, current, object); err != nil {
+		return err
+	}
 	return s.db.Write(batch, durable)
 }
 
-func (s *store) AbortUpload(ctx context.Context, bucket, key, uploadID string) ([]*s3api.PartMetadata, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *store) AbortUpload(ctx context.Context, bucket, key, uploadID string) error {
+	defer s.lock(bucket, key)()
 	if _, err := s.GetUpload(ctx, bucket, key, uploadID); err != nil {
-		return nil, err
+		return err
 	}
-	parts, err := s.listParts(uploadID, 0, math.MaxInt)
+	parts, err := s.listParts(uploadID, 0, 1)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := s.db.Write(endUpload(bucket, key, uploadID, parts), durable); err != nil {
-		return nil, err
+	batch := new(leveldb.Batch)
+	if err := endUpload(batch, bucket, key, uploadID, len(parts) > 0); err != nil {
+		return err
 	}
-	return parts, nil
+	return s.db.Write(batch, durable)
 }
 
 func (s *store) ListParts(ctx context.Context, bucket, key, uploadID string, after, limit int) ([]*s3api.PartMetadata, error) {
@@ -248,28 +285,47 @@ func (s *store) ListParts(ctx context.Context, bucket, key, uploadID string, aft
 
 func (s *store) listParts(uploadID string, after, limit int) ([]*s3api.PartMetadata, error) {
 	var parts []*s3api.PartMetadata
+	err := s.eachPart(uploadID, after, func(part *s3api.PartMetadata) bool {
+		parts = append(parts, part)
+		return len(parts) < limit
+	})
+	return parts, err
+}
+
+// eachPart calls f for the parts with numbers above after until it returns
+// false.
+func (s *store) eachPart(uploadID string, after int, f func(part *s3api.PartMetadata) (more bool)) error {
 	keys := util.BytesPrefix([]byte("part/" + uploadID + "/"))
 	keys.Start = partKey(uploadID, after+1)
 	iter := s.db.NewIterator(keys, nil)
 	defer iter.Release()
-	for len(parts) < limit && iter.Next() {
+	for more := true; more && iter.Next(); {
 		part, err := decode[s3api.PartMetadata](iter.Key(), iter.Value())
 		if err != nil {
-			return nil, err
+			return err
 		}
-		parts = append(parts, part)
+		more = f(part)
 	}
-	return parts, iter.Error()
+	return iter.Error()
 }
 
-// endUpload returns a batch that removes an upload and its parts.
-func endUpload(bucket, key, uploadID string, parts []*s3api.PartMetadata) *leveldb.Batch {
-	batch := new(leveldb.Batch)
+// endUpload removes an upload. If parts are left, they become garbage where they
+// are, because together they can be larger than a batch should be.
+func endUpload(batch *leveldb.Batch, bucket, key, uploadID string, partsLeft bool) error {
 	batch.Delete(uploadKey(bucket, key, uploadID))
-	for _, part := range parts {
-		batch.Delete(partKey(uploadID, part.Number))
+	if !partsLeft {
+		return nil
 	}
-	return batch
+	garbage := s3api.NewGarbage(nil)
+	return put(batch, garbageKey(garbage.Due, uploadID+"/"), garbage)
+}
+
+func put(batch *leveldb.Batch, key []byte, record any) error {
+	value, err := json.Marshal(record)
+	if err == nil {
+		batch.Put(key, value)
+	}
+	return err
 }
 
 // get returns the record with this key, or nil if there is none.
