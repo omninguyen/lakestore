@@ -1,9 +1,13 @@
 package s3api
 
 import (
+	"cmp"
+	"crypto/md5"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -16,14 +20,10 @@ import (
 )
 
 const (
-	xmlNamespace  = "http://s3.amazonaws.com/doc/2006-03-01/"
-	maxPartNumber = 10000
-)
-
-// Types of checksums of objects that are uploaded in parts.
-const (
-	fullObjectChecksum = "FULL_OBJECT" // of all the data
-	compositeChecksum  = "COMPOSITE"   // of the checksums of the parts
+	xmlNamespace      = "http://s3.amazonaws.com/doc/2006-03-01/"
+	maxPartNumber     = 10000
+	minPartSize       = 5 << 20 // except for the last part
+	maxCompletionSize = 4 << 20 // enough for the longest checksums of all parts
 )
 
 type initiateMultipartUploadResult struct {
@@ -132,10 +132,7 @@ func (s3a *S3ApiServer) UploadPartHandler(w http.ResponseWriter, r *s3Request) e
 	if err != nil {
 		return err
 	}
-	algorithm := upload.ChecksumAlgorithm
-	if algorithm == "" {
-		algorithm = defaultChecksum
-	}
+	algorithm := cmp.Or(upload.ChecksumAlgorithm, defaultChecksum)
 	data, err := r.uploadedData(w, algorithm)
 	if err != nil {
 		return err
@@ -145,7 +142,7 @@ func (s3a *S3ApiServer) UploadPartHandler(w http.ResponseWriter, r *s3Request) e
 	var sum hash.Hash
 	if data.checksum.algorithm != algorithm {
 		if upload.ChecksumAlgorithm != "" {
-			return invalidRequest("Checksum Type mismatch occurred, expected checksum Type: " + strings.ToLower(algorithm) + ", actual checksum Type: " + strings.ToLower(data.checksum.algorithm))
+			return checksumMismatch(algorithm, data.checksum.algorithm)
 		}
 		sum = checksumAlgorithms[algorithm]()
 		data.Reader = io.TeeReader(data.Reader, sum)
@@ -172,6 +169,250 @@ func (s3a *S3ApiServer) UploadPartHandler(w http.ResponseWriter, r *s3Request) e
 	w.Header().Set("x-amz-checksum-"+strings.ToLower(verified.Algorithm), verified.Value)
 	w.WriteHeader(http.StatusOK)
 	return nil
+}
+
+// completeMultipartUpload is the body of a CompleteMultipartUpload request.
+type completeMultipartUpload struct {
+	XMLName xml.Name        `xml:"CompleteMultipartUpload"`
+	Parts   []completedPart `xml:"Part"`
+}
+
+type completedPart struct {
+	PartNumber int
+	ETag       string
+	Checksums  []checksumElement `xml:",any"`
+}
+
+// checksumElement is an element whose name depends on the algorithm, such as
+// ChecksumCRC32.
+type checksumElement struct {
+	XMLName xml.Name
+	Value   string `xml:",chardata"`
+}
+
+type completeMultipartUploadResult struct {
+	XMLName      xml.Name `xml:"CompleteMultipartUploadResult"`
+	XMLNS        string   `xml:"xmlns,attr"`
+	Location     string
+	Bucket       string
+	Key          string
+	ETag         string
+	Checksum     checksumElement
+	ChecksumType string
+}
+
+// CompleteMultipartUploadHandler serves CompleteMultipartUpload. It only writes
+// metadata, so unlike S3, it knows the outcome before it has to answer.
+//
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r *s3Request) error {
+	if err := checkPutHeaders(r.Header, "X-Amz-Mp-Object-Size"); err != nil {
+		return err
+	}
+	uploadID, err := r.uploadID()
+	if err != nil {
+		return err
+	}
+	check, err := writeConditions(r.Header)
+	if err != nil {
+		return err
+	}
+	body, err := r.readDocument(w, maxCompletionSize)
+	if err != nil {
+		return err
+	}
+	var request completeMultipartUpload
+	if err := xml.Unmarshal(body, &request); err != nil || len(request.Parts) == 0 {
+		return errMalformedXML
+	}
+
+	object, err := s3a.completeUpload(r, uploadID, request.Parts, check)
+	if errors.Is(err, ErrNoSuchUpload) {
+		// Clients try again if they did not get the answer.
+		current, getErr := s3a.metadata.GetObject(r.Context(), r.Bucket, r.Key)
+		if getErr == nil && current.UploadID == uploadID {
+			object, err = current, nil
+		} else if getErr != nil && !errors.Is(getErr, ErrNoSuchKey) {
+			err = getErr
+		}
+	}
+	if err != nil {
+		return err
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	writeDocument(w, http.StatusOK, completeMultipartUploadResult{
+		XMLNS:        xmlNamespace,
+		Location:     scheme + "://" + r.Host + r.URL.EscapedPath(),
+		Bucket:       r.Bucket,
+		Key:          r.Key,
+		ETag:         `"` + object.ETag + `"`,
+		Checksum:     checksumElement{xml.Name{Local: "Checksum" + object.Checksum.Algorithm}, object.Checksum.Value},
+		ChecksumType: object.Checksum.kind(),
+	})
+	return nil
+}
+
+// completeUpload makes an object of the listed parts of an upload.
+func (s3a *S3ApiServer) completeUpload(r *s3Request, uploadID string, list []completedPart, check func(*ObjectMetadata) error) (*ObjectMetadata, error) {
+	upload, err := s3a.metadata.GetUpload(r.Context(), r.Bucket, r.Key, uploadID)
+	if err != nil {
+		return nil, err
+	}
+	var object *ObjectMetadata
+	var unused []Chunk
+	err = s3a.metadata.CompleteUpload(r.Context(), r.Bucket, r.Key, uploadID, func(parts []*PartMetadata, current *ObjectMetadata) (*ObjectMetadata, error) {
+		if check != nil {
+			if err := check(current); err != nil {
+				return nil, err
+			}
+		}
+		used, err := selectParts(upload, parts, list)
+		if err != nil {
+			return nil, err
+		}
+		unused = nil
+		rest := used
+		for _, part := range parts { // both are in the order of the numbers
+			if len(rest) > 0 && rest[0] == part {
+				rest = rest[1:]
+			} else {
+				unused = append(unused, part.Chunks...)
+			}
+		}
+		object, err = joinParts(r.Header, upload, used)
+		if err != nil {
+			return nil, err
+		}
+		object.UploadID = uploadID
+		return object, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s3a.discardChunks(r, unused)
+	return object, nil
+}
+
+// selectParts returns the parts of an upload that the client lists, if they are
+// what it thinks they are.
+func selectParts(upload *UploadMetadata, parts []*PartMetadata, list []completedPart) ([]*PartMetadata, error) {
+	for i := range list[1:] {
+		if list[i].PartNumber >= list[i+1].PartNumber {
+			return nil, errInvalidPartOrder
+		}
+	}
+	used := make([]*PartMetadata, 0, len(list))
+	for i, want := range list {
+		n, ok := slices.BinarySearchFunc(parts, want.PartNumber, func(part *PartMetadata, number int) int { return part.Number - number })
+		if !ok || strings.Trim(want.ETag, `"`) != parts[n].ETag {
+			return nil, errInvalidPart
+		}
+		part := parts[n]
+		if i < len(list)-1 && part.Size < minPartSize {
+			return nil, errEntityTooSmall
+		}
+		used = append(used, part)
+		checksum := "" // S3 ignores those with an algorithm that was not chosen
+		for _, element := range want.Checksums {
+			if element.XMLName.Local == "Checksum"+upload.ChecksumAlgorithm {
+				checksum = element.Value
+			}
+		}
+		if checksum == "" && upload.ChecksumType == compositeChecksum {
+			return nil, invalidRequest(fmt.Sprintf("The upload was created using a %s checksum. The complete request must include the checksum for each part. It was missing for part %d in the request.", strings.ToLower(upload.ChecksumAlgorithm), part.Number))
+		}
+		if checksum != "" && checksum != part.Checksum.Value {
+			return nil, &s3Error{errBadDigest.Code, fmt.Sprintf("The %s you specified for part %d did not match what we received.", upload.ChecksumAlgorithm, part.Number), errBadDigest.Status}
+		}
+	}
+	return used, nil
+}
+
+// joinParts returns the object that the parts make up, if it is what the client
+// says in the headers of its request.
+func joinParts(h http.Header, upload *UploadMetadata, parts []*PartMetadata) (*ObjectMetadata, error) {
+	object := &ObjectMetadata{
+		LastModified: time.Now().UTC(),
+		Headers:      upload.Headers,
+		UserMetadata: upload.UserMetadata,
+	}
+	etags := md5.New()
+	for _, part := range parts {
+		object.Size += part.Size
+		object.Chunks = append(object.Chunks, part.Chunks...)
+		etag, err := hex.DecodeString(part.ETag)
+		if err != nil {
+			return nil, fmt.Errorf("part %d has the ETag %q", part.Number, part.ETag)
+		}
+		etags.Write(etag)
+	}
+	object.ETag = fmt.Sprintf("%x-%d", etags.Sum(nil), len(parts))
+	if len(object.Chunks) > maxObjectChunks {
+		return nil, errEntityTooLarge
+	}
+	if size := h.Get("X-Amz-Mp-Object-Size"); size != "" && size != strconv.FormatInt(object.Size, 10) {
+		return nil, invalidRequest("The provided 'x-amz-mp-object-size' header does not match what was computed.")
+	}
+	var err error
+	if object.Checksum, err = joinChecksums(upload, parts); err != nil {
+		return nil, err
+	}
+	return object, checkObjectChecksum(h, upload, object.Checksum)
+}
+
+// joinChecksums returns the checksum of an object from those of its parts.
+//
+// https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+func joinChecksums(upload *UploadMetadata, parts []*PartMetadata) (*Checksum, error) {
+	if upload.ChecksumType != compositeChecksum {
+		algorithm := cmp.Or(upload.ChecksumAlgorithm, defaultChecksum)
+		value, err := combineCRCs(algorithm, parts)
+		return &Checksum{Algorithm: algorithm, Value: value}, err
+	}
+	sum := checksumAlgorithms[upload.ChecksumAlgorithm]()
+	for i, part := range parts {
+		if part.Number != i+1 {
+			// S3 has this status and code for it too.
+			return nil, &s3Error{errInternalError.Code, "With a composite checksum, part numbers must be consecutive and begin with 1.", errInternalError.Status}
+		}
+		value, err := base64.StdEncoding.DecodeString(part.Checksum.Value)
+		if err != nil {
+			return nil, fmt.Errorf("checksum of part %d: %w", part.Number, err)
+		}
+		sum.Write(value)
+	}
+	value := base64.StdEncoding.EncodeToString(sum.Sum(nil))
+	return &Checksum{Algorithm: upload.ChecksumAlgorithm, Value: fmt.Sprintf("%s-%d", value, len(parts))}, nil
+}
+
+// checkObjectChecksum compares the checksum of an object with the one in the
+// headers of the request, if any.
+func checkObjectChecksum(h http.Header, upload *UploadMetadata, checksum *Checksum) error {
+	if kind := h.Get("X-Amz-Checksum-Type"); kind != "" && !strings.EqualFold(kind, checksum.kind()) {
+		return &s3Error{errBadDigest.Code, "The checksum type you specified is not that of the upload.", errBadDigest.Status}
+	}
+	sent, err := headerChecksum(h)
+	if err != nil || sent == nil {
+		return err
+	}
+	if sent.Algorithm != checksum.Algorithm {
+		if upload.ChecksumAlgorithm == "" && slices.Contains([]string{"CRC32", "CRC32C", "SHA1", "SHA256"}, sent.Algorithm) {
+			return nil // S3 accepts these without a look at them
+		}
+		return checksumMismatch(checksum.Algorithm, sent.Algorithm)
+	}
+	value, _, _ := strings.Cut(checksum.Value, "-")
+	if sent.Value != checksum.Value && sent.Value != value {
+		return &s3Error{errBadDigest.Code, "The " + checksum.Algorithm + " you specified did not match the calculated checksum.", errBadDigest.Status}
+	}
+	return nil
+}
+
+func checksumMismatch(want, got string) error {
+	return invalidRequest("Checksum Type mismatch occurred, expected checksum Type: " + strings.ToLower(want) + ", actual checksum Type: " + strings.ToLower(got))
 }
 
 // AbortMultipartUploadHandler serves AbortMultipartUpload.

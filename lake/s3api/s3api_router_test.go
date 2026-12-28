@@ -147,6 +147,7 @@ func TestRoute(t *testing.T) {
 		{"PUT", "/B/key", errInvalidBucketName},
 		{"POST", "/bkt/key", errNotImplemented},
 		{"POST", "/bkt/key?uploads&restore", errNotImplemented},
+		{"POST", "/bkt/key?uploadId=u&uploads", errNotImplemented},
 		{"DELETE", "/bkt/key", errNotImplemented},
 		{"DELETE", "/bkt/key?uploadId=u&tagging", errNotImplemented},
 		{"OPTIONS", "/bkt/key", errNotImplemented},

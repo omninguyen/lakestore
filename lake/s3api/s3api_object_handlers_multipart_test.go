@@ -1,14 +1,20 @@
 package s3api
 
 import (
+	"cmp"
 	"context"
+	"crypto/md5"
+	"encoding/base64"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -272,6 +278,50 @@ func TestUploadPartCommit(t *testing.T) {
 	}
 }
 
+func TestCompleteMultipartUploadSDK(t *testing.T) {
+	g := newTestGateway(t)
+	g.seaweed.addVolume(t, "7", nil)
+	s3a := &S3ApiServer{log: newTestLog(t), iam: testIAM(t), metadata: g.store, volumes: newTestVolumeClient(g.seaweed.master)}
+	srv := httptest.NewTLSServer(s3a.newRouter())
+	defer srv.Close()
+	client := s3.New(s3.Options{
+		Region:       "us-east-1",
+		BaseEndpoint: aws.String(srv.URL),
+		HTTPClient:   srv.Client(),
+		UsePathStyle: true,
+		Credentials:  credentials.NewStaticCredentialsProvider(testAccessKey, testSecretKey, ""),
+	})
+	bucket, key := aws.String("bkt"), aws.String("a//b <ảnh>+1")
+	data := randomData(testPartSize + 1)
+	for _, algorithm := range []types.ChecksumAlgorithm{"", types.ChecksumAlgorithmCrc32, types.ChecksumAlgorithmCrc64nvme} {
+		upload, err := client.CreateMultipartUpload(t.Context(), &s3.CreateMultipartUploadInput{Bucket: bucket, Key: key, ChecksumAlgorithm: algorithm})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parts []types.CompletedPart
+		for i, body := range []string{data[:testPartSize], data[testPartSize:]} {
+			number := aws.Int32(int32(i + 1))
+			part, err := client.UploadPart(t.Context(), &s3.UploadPartInput{Bucket: bucket, Key: key, UploadId: upload.UploadId, PartNumber: number, Body: strings.NewReader(body), ChecksumAlgorithm: algorithm})
+			if err != nil {
+				t.Fatal(err)
+			}
+			parts = append(parts, types.CompletedPart{PartNumber: number, ETag: part.ETag, ChecksumCRC32: part.ChecksumCRC32, ChecksumCRC64NVME: part.ChecksumCRC64NVME})
+		}
+		result, err := client.CompleteMultipartUpload(t.Context(), &s3.CompleteMultipartUploadInput{Bucket: bucket, Key: key, UploadId: upload.UploadId, MpuObjectSize: aws.Int64(int64(len(data))), MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}})
+		if err != nil || *result.Key != *key || *result.Location != srv.URL+"/bkt/a//b%20%3C%E1%BA%A3nh%3E%2B1" {
+			t.Fatalf("CompleteMultipartUpload with %q: %+v, %v", algorithm, result, err)
+		}
+		object, err := client.GetObject(t.Context(), &s3.GetObjectInput{Bucket: bucket, Key: key, ChecksumMode: types.ChecksumModeEnabled})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := io.ReadAll(object.Body); err != nil || string(got) != data || *object.ETag != *result.ETag {
+			t.Errorf("GetObject with %q: %d bytes, %v", algorithm, len(got), err)
+		}
+		object.Body.Close()
+	}
+}
+
 func TestMultipartUploadSDK(t *testing.T) {
 	g := newTestGateway(t)
 	volume := g.seaweed.addVolume(t, "7", nil)
@@ -301,4 +351,253 @@ func TestMultipartUploadSDK(t *testing.T) {
 	if _, err := client.AbortMultipartUpload(t.Context(), abort); !errors.As(err, &missing) {
 		t.Errorf("AbortMultipartUpload again: %v", err)
 	}
+}
+
+const testPartSize = minPartSize
+
+// uploadParts uploads data in parts with the given numbers, all of the smallest
+// size but the last one, and returns the list of them for a completion.
+func (g *testGateway) uploadParts(t *testing.T, query, data string, numbers ...int) []completedPart {
+	t.Helper()
+	var list []completedPart
+	for i, number := range numbers {
+		part := data[i*testPartSize:]
+		if i < len(numbers)-1 {
+			part = part[:testPartSize]
+		}
+		resp, body := g.put(t, fmt.Sprintf("/bkt/new?partNumber=%d&%s", number, query), part)
+		checkPut(t, "part", resp, body, "")
+		completed := completedPart{PartNumber: number, ETag: resp.Header.Get("ETag")}
+		for algorithm := range checksumAlgorithms {
+			if value := resp.Header.Get("x-amz-checksum-" + strings.ToLower(algorithm)); value != "" {
+				completed.Checksums = []checksumElement{{xml.Name{Local: "Checksum" + algorithm}, value}}
+			}
+		}
+		list = append(list, completed)
+	}
+	return list
+}
+
+func (g *testGateway) complete(t *testing.T, query string, list []completedPart, headers ...string) (*http.Response, string) {
+	t.Helper()
+	body, err := xml.Marshal(completeMultipartUpload{Parts: list})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g.send(t, "POST", "/bkt/new?"+query, string(body), headers...)
+}
+
+func checkCompleted(t *testing.T, name string, resp *http.Response, body string) *completeMultipartUploadResult {
+	t.Helper()
+	var result struct {
+		XMLName                                   xml.Name `xml:"http://s3.amazonaws.com/doc/2006-03-01/ CompleteMultipartUploadResult"`
+		Location, Bucket, Key, ETag, ChecksumType string
+		Checksums                                 []checksumElement `xml:",any"`
+	}
+	if err := xml.Unmarshal([]byte(body), &result); err != nil || resp.StatusCode != http.StatusOK || len(result.Checksums) != 1 {
+		t.Fatalf("%s: status %d, %s", name, resp.StatusCode, body)
+	}
+	return &completeMultipartUploadResult{Location: result.Location, Bucket: result.Bucket, Key: result.Key, ETag: result.ETag, Checksum: result.Checksums[0], ChecksumType: result.ChecksumType}
+}
+
+func TestCompleteMultipartUpload(t *testing.T) {
+	data := randomData(2*testPartSize + 77)
+	md5s := ""
+	for _, part := range []string{data[:testPartSize], data[testPartSize : 2*testPartSize], data[2*testPartSize:]} {
+		sum := md5.Sum([]byte(part))
+		md5s += string(sum[:])
+	}
+	composite := func(algorithm string) string {
+		sums := ""
+		for _, part := range []string{data[:testPartSize], data[testPartSize : 2*testPartSize], data[2*testPartSize:]} {
+			sum, _ := base64.StdEncoding.DecodeString(checksumOf(algorithm, part).Value)
+			sums += string(sum)
+		}
+		return checksumOf(algorithm, sums).Value + "-3"
+	}
+	for _, tt := range []struct{ algorithm, kind, want string }{
+		{"", "", checksumOf("CRC64NVME", data).Value},
+		{"CRC64NVME", "FULL_OBJECT", checksumOf("CRC64NVME", data).Value},
+		{"CRC32", "FULL_OBJECT", checksumOf("CRC32", data).Value},
+		{"CRC32C", "COMPOSITE", composite("CRC32C")},
+		{"SHA256", "COMPOSITE", composite("SHA256")},
+	} {
+		name := tt.algorithm + " " + tt.kind
+		g := newTestGateway(t)
+		volume := g.seaweed.addVolume(t, "7", nil)
+		headers := []string{"Content-Type", "image/png", "x-amz-meta-city", "Huế"}
+		if tt.algorithm != "" {
+			headers = append(headers, "x-amz-checksum-algorithm", tt.algorithm, "x-amz-checksum-type", tt.kind)
+		}
+		query := g.createUpload(t, headers...)
+		list := g.uploadParts(t, query, data, 1, 2, 3)
+		g.put(t, "/bkt/new?partNumber=9&"+query, "not listed")
+		files := volume.stored()
+
+		algorithm := cmp.Or(tt.algorithm, "CRC64NVME")
+		resp, body := g.complete(t, query, list, "x-amz-mp-object-size", strconv.Itoa(len(data)), "x-amz-checksum-type", cmp.Or(tt.kind, "FULL_OBJECT"), "x-amz-checksum-"+algorithm, tt.want)
+		result := checkCompleted(t, name, resp, body)
+		etag := `"` + md5Hex(md5s) + `-3"`
+		if result.Location != g.URL+"/bkt/new" || result.Bucket != "bkt" || result.Key != "new" || result.ETag != etag {
+			t.Errorf("%s: %s", name, body)
+		}
+		if result.Checksum.XMLName.Local != "Checksum"+algorithm || result.Checksum.Value != tt.want || result.ChecksumType != cmp.Or(tt.kind, "FULL_OBJECT") {
+			t.Errorf("%s: %s, want the checksum %s", name, body, tt.want)
+		}
+		if volume.stored() != files-1 {
+			t.Errorf("%s: %d files, there were %d with the part that is not listed", name, volume.stored(), files)
+		}
+
+		resp, body = g.send(t, "GET", "/bkt/new", "", "x-amz-checksum-mode", "ENABLED")
+		if resp.StatusCode != http.StatusOK || body != data {
+			t.Errorf("%s: GET has status %d and %d bytes", name, resp.StatusCode, len(body))
+		}
+		for header, want := range map[string]string{"ETag": etag, "Content-Type": "image/png", "x-amz-meta-city": "=?UTF-8?b?SHXhur8=?=", "x-amz-checksum-type": cmp.Or(tt.kind, "FULL_OBJECT"), "x-amz-checksum-" + algorithm: tt.want} {
+			if got := resp.Header.Get(header); got != want {
+				t.Errorf("%s: %s is %q, want %q", name, header, got, want)
+			}
+		}
+
+		// The client asks again if it lost the answer.
+		again, repeated := g.complete(t, query, list, "If-None-Match", "*")
+		if again.StatusCode != http.StatusOK || repeated == "" || checkCompleted(t, name, again, repeated).ETag != etag {
+			t.Errorf("%s: status %d the second time, %s", name, again.StatusCode, repeated)
+		}
+		g.put(t, "/bkt/new", "other")
+		resp, body = g.complete(t, query, list)
+		checkPut(t, name+" after another write", resp, body, "NoSuchUpload")
+	}
+}
+
+func TestCompleteMultipartUploadRefused(t *testing.T) {
+	g := newTestGateway(t)
+	g.seaweed.addVolume(t, "7", nil)
+	data := randomData(testPartSize + 77)
+	size := strconv.Itoa(len(data))
+	none := g.createUpload(t)
+	parts := g.uploadParts(t, none, data, 2, 5)
+	crc32 := g.createUpload(t, "x-amz-checksum-algorithm", "CRC32")
+	crc32Parts := g.uploadParts(t, crc32, data, 1, 2)
+	full := g.createUpload(t, "x-amz-checksum-algorithm", "CRC32", "x-amz-checksum-type", "FULL_OBJECT")
+	fullParts := g.uploadParts(t, full, data, 1, 2)
+	gap := g.createUpload(t, "x-amz-checksum-algorithm", "CRC32")
+	gapParts := g.uploadParts(t, gap, data, 1, 3)
+	small := g.createUpload(t)
+	g.put(t, "/bkt/new?partNumber=1&"+small, data[:testPartSize-1])
+	g.put(t, "/bkt/new?partNumber=2&"+small, "x")
+
+	// change returns a list whose second part is different.
+	change := func(list []completedPart, f func(*completedPart)) []completedPart {
+		list = slices.Clone(list)
+		f(&list[1])
+		return list
+	}
+	wrongChecksum := []checksumElement{{xml.Name{Local: "ChecksumCRC32"}, "AAAAAA=="}}
+	for _, tt := range []struct {
+		name, query string
+		list        []completedPart
+		headers     []string
+		code        string
+	}{
+		{"no parts", none, nil, nil, "MalformedXML"},
+		{"wrong order", none, []completedPart{parts[1], parts[0]}, nil, "InvalidPartOrder"},
+		{"twice the same", none, []completedPart{parts[0], parts[0]}, nil, "InvalidPartOrder"},
+		{"missing part", none, change(parts, func(p *completedPart) { p.PartNumber = 6 }), nil, "InvalidPart"},
+		{"other data", none, change(parts, func(p *completedPart) { p.ETag = parts[0].ETag }), nil, "InvalidPart"},
+		{"no ETag", none, change(parts, func(p *completedPart) { p.ETag = "" }), nil, "InvalidPart"},
+		{"small part", small, []completedPart{{PartNumber: 1, ETag: md5Hex(data[:testPartSize-1])}, {PartNumber: 2, ETag: md5Hex("x")}}, nil, "EntityTooSmall"},
+		{"wrong size", none, parts, []string{"x-amz-mp-object-size", "77"}, "InvalidRequest"},
+		{"unknown upload", "uploadId=" + newUploadID(testModified), parts, nil, "NoSuchUpload"},
+		{"invalid upload", "uploadId=x", parts, nil, "NoSuchUpload"},
+		{"not there", none, parts, []string{"If-Match", `"x"`}, "NoSuchKey"},
+		{"unknown header", none, parts, []string{"x-amz-other", "x"}, "NotImplemented"},
+
+		{"no checksum of a part", crc32, change(crc32Parts, func(p *completedPart) { p.Checksums = nil }), nil, "InvalidRequest"},
+		{"wrong checksum of a part", crc32, change(crc32Parts, func(p *completedPart) { p.Checksums = wrongChecksum }), nil, "BadDigest"},
+		{"wrong checksum of a part, whole object", full, change(fullParts, func(p *completedPart) { p.Checksums = wrongChecksum }), nil, "BadDigest"},
+		{"gap", gap, gapParts, nil, "InternalError"},
+		{"wrong checksum", crc32, crc32Parts, []string{"x-amz-checksum-crc32", "AAAAAA==-2"}, "BadDigest"},
+		{"wrong checksum of the object", full, fullParts, []string{"x-amz-checksum-crc32", "AAAAAA=="}, "BadDigest"},
+		{"other type", full, fullParts, []string{"x-amz-checksum-type", "COMPOSITE"}, "BadDigest"},
+		{"other algorithm", crc32, crc32Parts, []string{"x-amz-checksum-sha1", "x"}, "InvalidRequest"},
+		{"two checksums", crc32, crc32Parts, []string{"x-amz-checksum-sha1", "x", "x-amz-checksum-crc32", "x"}, "InvalidRequest"},
+		{"wrong checksum, none chosen", none, parts, []string{"x-amz-checksum-crc64nvme", "AAAAAAAAAAA="}, "BadDigest"},
+		{"SHA512, none chosen", none, parts, []string{"x-amz-checksum-sha512", "x"}, "InvalidRequest"},
+	} {
+		resp, body := g.complete(t, tt.query, tt.list, tt.headers...)
+		checkPut(t, tt.name, resp, body, tt.code)
+	}
+	for _, body := range []string{"", "x", "<Other/>", "<CompleteMultipartUpload><Part><PartNumber>x</PartNumber></Part></CompleteMultipartUpload>"} {
+		resp, answer := g.send(t, "POST", "/bkt/new?"+none, body)
+		checkPut(t, body, resp, answer, "MalformedXML")
+	}
+	if resp, _ := g.do(t, "GET", "/bkt/new"); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("there is an object: status %d", resp.StatusCode)
+	}
+
+	// After all that, the uploads must still be complete.
+	for _, tt := range []struct {
+		name, query string
+		list        []completedPart
+		headers     []string
+	}{
+		{"none chosen", none, change(parts, func(p *completedPart) { p.ETag = strings.Trim(p.ETag, `"`); p.Checksums = wrongChecksum }), []string{"x-amz-checksum-sha1", "ignored", "x-amz-mp-object-size", size, "If-None-Match", "*"}},
+		{"composite", crc32, crc32Parts, nil},
+		{"checksum of the parts is optional", full, []completedPart{{PartNumber: 1, ETag: fullParts[0].ETag}, {PartNumber: 2, ETag: fullParts[1].ETag}}, nil},
+		{"one small part", small, []completedPart{{PartNumber: 2, ETag: md5Hex("x")}}, nil},
+	} {
+		resp, body := g.complete(t, tt.query, tt.list, tt.headers...)
+		checkCompleted(t, tt.name, resp, body)
+	}
+	resp, body := g.complete(t, gap, gapParts, "If-None-Match", "*")
+	checkPut(t, "there already", resp, body, "PreconditionFailed")
+}
+
+func TestObjectChecksum(t *testing.T) {
+	upload := &UploadMetadata{ChecksumAlgorithm: "CRC32", ChecksumType: compositeChecksum}
+	for value, ok := range map[string]bool{"abcdef==": true, "abcdef==-2": true, "abcdef==-3": false, "": false, "xbcdef==": false} {
+		h := http.Header{"X-Amz-Checksum-Crc32": {value}}
+		if err := checkObjectChecksum(h, upload, &Checksum{"CRC32", "abcdef==-2"}); (err == nil) != ok {
+			t.Errorf("%q: %v", value, err)
+		}
+	}
+}
+
+func TestCompleteTooManyChunks(t *testing.T) {
+	part := func(chunks int) *PartMetadata {
+		return &PartMetadata{Number: 1, ETag: md5Hex(""), Checksum: checksumOf(defaultChecksum, ""), Chunks: make([]Chunk, chunks)}
+	}
+	if _, err := joinParts(http.Header{}, &UploadMetadata{}, []*PartMetadata{part(maxObjectChunks - 1), part(1)}); err != nil {
+		t.Errorf("at the limit: %v", err)
+	}
+	if _, err := joinParts(http.Header{}, &UploadMetadata{}, []*PartMetadata{part(maxObjectChunks), part(1)}); err != errEntityTooLarge {
+		t.Errorf("above the limit: %v", err)
+	}
+}
+
+func TestCompleteUnknownOutcome(t *testing.T) {
+	g := newTestGateway(t)
+	volume := g.seaweed.addVolume(t, "7", nil)
+	query := g.createUpload(t)
+	list := g.uploadParts(t, query, "data", 1)
+	g.put(t, "/bkt/new?partNumber=2&"+query, "not listed")
+	s3a := &S3ApiServer{log: newTestLog(t), metadata: completionHook{g.store}, volumes: newTestVolumeClient(g.seaweed.master)}
+	g.Config.Handler = s3a.newRouter()
+	resp, body := g.complete(t, query, list)
+	checkPut(t, "unknown outcome", resp, body, "InternalError")
+	if volume.stored() != 2 {
+		t.Errorf("%d files", volume.stored())
+	}
+	resp, body = g.complete(t, query, list)
+	checkCompleted(t, "again", resp, body)
+}
+
+// completionHook loses the answer of the store after it has written an object.
+type completionHook struct{ MetadataStore }
+
+func (s completionHook) CompleteUpload(ctx context.Context, bucket, key, uploadID string, complete func([]*PartMetadata, *ObjectMetadata) (*ObjectMetadata, error)) error {
+	if err := s.MetadataStore.CompleteUpload(ctx, bucket, key, uploadID, complete); err != nil {
+		return err
+	}
+	return errors.New("connection lost")
 }

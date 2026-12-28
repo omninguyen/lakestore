@@ -41,7 +41,7 @@ func (s3a *S3ApiServer) CreateBucketHandler(w http.ResponseWriter, r *s3Request)
 		return errNotImplemented
 	}
 
-	body, err := r.readDocument(w)
+	body, err := r.readDocument(w, 64<<10)
 	if err != nil {
 		return err
 	}
@@ -94,16 +94,14 @@ func hasHeaderPrefix(h http.Header, prefix string) bool {
 	return false
 }
 
-const maxDocumentSize = 64 << 10
-
 // readDocument reads the XML document in the request body.
-func (r *s3Request) readDocument(w http.ResponseWriter) ([]byte, error) {
+func (r *s3Request) readDocument(w http.ResponseWriter, maxSize int64) ([]byte, error) {
 	body, err := r.verifiedBody(w)
 	if err != nil {
 		return nil, err
 	}
-	data, err := io.ReadAll(io.LimitReader(body, maxDocumentSize+1))
-	if err == nil && len(data) > maxDocumentSize {
+	data, err := io.ReadAll(io.LimitReader(body, maxSize+1))
+	if err == nil && int64(len(data)) > maxSize {
 		return nil, errMalformedXML
 	}
 	return data, err

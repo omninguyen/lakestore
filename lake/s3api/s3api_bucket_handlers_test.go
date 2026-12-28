@@ -70,7 +70,7 @@ func TestCreateBucket(t *testing.T) {
 		{"not XML", "/new", `{"region": "hcm"}`, nil, errMalformedXML},
 		{"cut XML", "/new", hcm[:len(hcm)-5], nil, errMalformedXML},
 		{"other XML", "/new", `<VersioningConfiguration/>`, nil, errMalformedXML},
-		{"large body", "/new", hcm + strings.Repeat(" ", maxDocumentSize), nil, errMalformedXML},
+		{"large body", "/new", hcm + strings.Repeat(" ", 64<<10), nil, errMalformedXML},
 		{"directory bucket", "/new", `<CreateBucketConfiguration><Bucket><Type>Directory</Type></Bucket></CreateBucketConfiguration>`, nil, errNotImplemented},
 		{"zone", "/new", `<CreateBucketConfiguration><Location/></CreateBucketConfiguration>`, nil, errNotImplemented},
 		{"tags", "/new", `<CreateBucketConfiguration><Tags/></CreateBucketConfiguration>`, nil, errNotImplemented},
