@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 )
 
@@ -17,12 +16,12 @@ import (
 // body, reading it to the end fails unless the hash is right. The signature
 // alone does not cover the body.
 func (r *s3Request) verifiedBody(w http.ResponseWriter) (io.Reader, error) {
-	body := &bodyReader{r.Body, http.NewResponseController(w)}
+	body := r.timedBody(w)
 	want := r.Header.Get("X-Amz-Content-Sha256")
 	if want == "" || want == unsignedPayload {
 		return body, nil
 	}
-	if strings.HasPrefix(want, "STREAMING-") {
+	if isStreaming(r.Header) {
 		return nil, errNotImplemented
 	}
 	sum, err := hex.DecodeString(want)
@@ -34,6 +33,11 @@ func (r *s3Request) verifiedBody(w http.ResponseWriter) (io.Reader, error) {
 
 // bodyTimeout is how long to wait for a client that has stopped sending.
 var bodyTimeout = 30 * time.Second
+
+// timedBody returns the request body as the client sends it.
+func (r *s3Request) timedBody(w http.ResponseWriter) io.Reader {
+	return &bodyReader{r.Body, http.NewResponseController(w)}
+}
 
 // bodyReader reads a request body and turns failures into S3 errors.
 type bodyReader struct {

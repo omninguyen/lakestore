@@ -47,6 +47,13 @@ var (
 	errSlowDown                      = &s3Error{"SlowDown", "Reduce your request rate.", http.StatusServiceUnavailable}
 )
 
+// Errors in the encoding of a body. S3 has them, but does not document them.
+var (
+	errInvalidChunkSize = &s3Error{"InvalidChunkSizeError", "Only the last chunk is allowed to have a size less than 8192 bytes.", http.StatusForbidden}
+	errMalformedChunk   = &s3Error{"InvalidRequest", "The aws-chunked encoding of the body is not well-formed.", http.StatusBadRequest}
+	errMalformedTrailer = &s3Error{"MalformedTrailerError", "The request contained trailing data that was not well-formed or did not conform to our published schema.", http.StatusBadRequest}
+)
+
 func invalidRequest(message string) *s3Error {
 	return &s3Error{"InvalidRequest", message, http.StatusBadRequest}
 }

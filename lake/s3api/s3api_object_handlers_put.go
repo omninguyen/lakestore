@@ -36,9 +36,11 @@ var knownPutHeaders = []string{
 	"X-Amz-Acl",
 	"X-Amz-Content-Sha256",
 	"X-Amz-Date",
+	"X-Amz-Decoded-Content-Length",
 	"X-Amz-Request-Payer",
 	"X-Amz-Sdk-Checksum-Algorithm",
 	"X-Amz-Storage-Class",
+	"X-Amz-Trailer",
 	"X-Amz-User-Agent",
 }
 
@@ -50,17 +52,14 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *s3Request) er
 	if err := checkPutHeaders(r.Header); err != nil {
 		return err
 	}
-	body, err := r.verifiedBody(w)
+	body, size, err := r.objectBody(w)
 	if err != nil {
 		return err
 	}
-	if r.Header.Get("Content-Length") == "" { // Go takes it for 0
-		return errMissingContentLength
-	}
-	if r.ContentLength > maxPutSize {
+	if size > maxPutSize {
 		return errEntityTooLarge
 	}
-	object := &ObjectMetadata{Size: r.ContentLength}
+	object := &ObjectMetadata{Size: size}
 	if object.Headers, object.UserMetadata, err = requestMetadata(r.Header); err != nil {
 		return err
 	}
@@ -93,7 +92,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *s3Request) er
 	md5Sum := md5.New()
 	object.Chunks, err = s3a.volumes.upload(r.Context(), io.TeeReader(body, io.MultiWriter(md5Sum, checksum)), object.Size)
 	if err == nil {
-		// Only at its end does the body tell whether its hash is right.
+		// Only at its end does the body tell whether it is right.
 		if _, err = io.ReadFull(body, make([]byte, 1)); err == io.EOF {
 			err = nil
 		} else if err == nil {
@@ -104,7 +103,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *s3Request) er
 		err = errBadDigest
 	}
 	if err == nil {
-		object.Checksum, err = checksum.verify()
+		object.Checksum, err = checksum.verify(r.Trailer)
 	}
 	if err != nil {
 		s3a.discardChunks(r, object.Chunks)
@@ -150,7 +149,7 @@ func checkPutHeaders(h http.Header) error {
 	if class := h.Get("X-Amz-Storage-Class"); class != "" && class != "STANDARD" {
 		return errInvalidStorageClass
 	}
-	if strings.Contains(strings.ToLower(h.Get("Content-Encoding")), "aws-chunked") {
+	if strings.Contains(strings.ToLower(h.Get("Content-Encoding")), "aws-chunked") && !isStreaming(h) {
 		return errNotImplemented
 	}
 	return nil
@@ -162,6 +161,11 @@ func requestMetadata(h http.Header) (headers, userMetadata map[string]string, er
 	size, userSize := 0, 0
 	for name, values := range h {
 		value := strings.Join(values, ",")
+		if name == "Content-Encoding" && isStreaming(h) {
+			if value = withoutAWSChunked(value); value == "" {
+				continue
+			}
+		}
 		userName, isUser := strings.CutPrefix(name, "X-Amz-Meta-")
 		if !isUser && !slices.Contains(storedHeaders, name) {
 			continue
