@@ -41,7 +41,9 @@ var (
 	errKeyTooLong                    = &s3Error{"KeyTooLongError", "Your key is too long.", http.StatusBadRequest}
 	errMalformedXML                  = &s3Error{"MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema.", http.StatusBadRequest}
 	errMetadataTooLarge              = &s3Error{"MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size.", http.StatusBadRequest}
+	errMissingChecksum               = &s3Error{"InvalidRequest", "Missing required header for this request: Content-MD5 OR x-amz-checksum-*", http.StatusBadRequest}
 	errMissingContentLength          = &s3Error{"MissingContentLength", "You must provide the Content-Length HTTP header.", http.StatusLengthRequired}
+	errMissingRequestBody            = &s3Error{"MissingRequestBodyError", "Request body is empty.", http.StatusBadRequest}
 	ErrNoSuchBucket                  = &s3Error{"NoSuchBucket", "The specified bucket does not exist.", http.StatusNotFound}
 	ErrNoSuchKey                     = &s3Error{"NoSuchKey", "The specified key does not exist.", http.StatusNotFound}
 	ErrNoSuchUpload                  = &s3Error{"NoSuchUpload", "The specified multipart upload does not exist. The upload ID might be invalid, or the multipart upload might have been aborted or completed.", http.StatusNotFound}
