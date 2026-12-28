@@ -8,6 +8,22 @@ import (
 	"github.com/omninguyen/lakestore/lake/s3api"
 )
 
+func (s *store) ListBuckets(_ context.Context, prefix, after string, limit int) ([]*s3api.BucketMetadata, error) {
+	var list []*s3api.BucketMetadata
+	nameStart := len(bucketKey(""))
+	iter := s.db.NewIterator(util.BytesPrefix(bucketKey(prefix)), nil)
+	defer iter.Release()
+	for more := iter.Seek(bucketKey(first(prefix, after))); more && len(list) < limit; more = iter.Next() {
+		bucket, err := decode[s3api.BucketMetadata](iter.Key(), iter.Value())
+		if err != nil {
+			return nil, err
+		}
+		bucket.Name = string(iter.Key()[nameStart:])
+		list = append(list, bucket)
+	}
+	return list, iter.Error()
+}
+
 func (s *store) ListObjects(_ context.Context, bucket string, query s3api.ListQuery) ([]*s3api.ListedObject, error) {
 	var list []*s3api.ListedObject
 	keyStart := len(objectKey(bucket, ""))
