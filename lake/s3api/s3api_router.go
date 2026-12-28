@@ -20,6 +20,7 @@ const (
 	opCreateBucket            operation = "CreateBucket"
 	opCreateMultipartUpload   operation = "CreateMultipartUpload"
 	opDeleteObject            operation = "DeleteObject"
+	opDeleteObjects           operation = "DeleteObjects"
 	opGetObject               operation = "GetObject"
 	opHeadObject              operation = "HeadObject"
 	opListParts               operation = "ListParts"
@@ -125,6 +126,8 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 	for _, path := range []string{"", "/"} {
 		bucket.Methods(http.MethodPut).Path(path).MatcherFunc(exactQueries()).
 			Handler(s3a.handle(opCreateBucket, s3a.CreateBucketHandler))
+		bucket.Methods(http.MethodPost).Path(path).MatcherFunc(exactQueries("delete")).
+			Handler(s3a.handle(opDeleteObjects, s3a.DeleteObjectsHandler))
 	}
 	for _, route := range []struct {
 		method  string
