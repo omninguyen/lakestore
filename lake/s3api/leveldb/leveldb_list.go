@@ -56,6 +56,44 @@ func (s *store) ListObjects(_ context.Context, bucket string, query s3api.ListQu
 	return list, nil
 }
 
+func (s *store) ListUploads(_ context.Context, bucket string, query s3api.ListQuery, afterID string) ([]*s3api.ListedUpload, error) {
+	var list []*s3api.ListedUpload
+	keyStart := len(uploadPrefix(bucket, ""))
+	keys := util.BytesPrefix(uploadPrefix(bucket, query.Prefix))
+	start := keys.Start
+	if query.After >= query.Prefix && afterID != "" {
+		start = uploadKey(bucket, query.After, first("", afterID))
+	} else if query.After >= query.Prefix {
+		start = uploadKey(bucket, query.After, "\xff") // after all uploads of this key
+	}
+	iter := s.db.NewIterator(keys, nil)
+	defer iter.Release()
+	for more := iter.Seek(start); more && len(list) < query.Limit; {
+		key, uploadID := splitUploadKey(iter.Key()[keyStart:])
+		if prefix, ok := query.CommonPrefix(key); ok {
+			if prefix > query.After {
+				list = append(list, &s3api.ListedUpload{Key: prefix, CommonPrefix: true})
+			}
+			more = iter.Seek(util.BytesPrefix(uploadPrefix(bucket, prefix)).Limit)
+			continue
+		}
+		upload, err := decode[s3api.ListedUpload](iter.Key(), iter.Value())
+		if err != nil {
+			return nil, err
+		}
+		upload.Key, upload.UploadID = key, uploadID
+		list = append(list, upload)
+		more = iter.Next()
+	}
+	if err := iter.Error(); err != nil {
+		return nil, err
+	}
+	if len(list) == 0 {
+		return nil, s.checkBucket(bucket)
+	}
+	return list, nil
+}
+
 // first returns the first text that can begin with prefix and sort after the
 // text after.
 func first(prefix, after string) string {

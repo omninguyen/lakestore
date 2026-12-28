@@ -155,6 +155,9 @@ func TestUploadKeyOrder(t *testing.T) {
 			if record <= last {
 				t.Errorf("%q comes after %q", last, record)
 			}
+			if gotKey, gotID := splitUploadKey([]byte(record[len("upload/bkt/"):])); gotKey != key || gotID != id {
+				t.Errorf("%q splits into %q and %q", record, gotKey, gotID)
+			}
 			last = record
 		}
 	}
