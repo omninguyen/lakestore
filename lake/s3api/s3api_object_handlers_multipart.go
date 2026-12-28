@@ -22,6 +22,7 @@ import (
 const (
 	xmlNamespace      = "http://s3.amazonaws.com/doc/2006-03-01/"
 	maxPartNumber     = 10000
+	maxListedParts    = 1000    // in one answer
 	minPartSize       = 5 << 20 // except for the last part
 	maxCompletionSize = 4 << 20 // enough for the longest checksums of all parts
 )
@@ -79,6 +80,15 @@ func (r *s3Request) uploadID() (string, error) {
 	return id, nil
 }
 
+// partNumber returns the number in the query.
+func (r *s3Request) partNumber() (int, error) {
+	number, err := strconv.Atoi(r.URL.Query().Get("partNumber"))
+	if err != nil || number < 1 || number > maxPartNumber {
+		return 0, invalidArgument("Part number must be an integer between 1 and 10000, inclusive")
+	}
+	return number, nil
+}
+
 // chosenChecksum returns which checksum the client wants for an object that it
 // uploads in parts, or empty strings if it does not say.
 //
@@ -120,9 +130,9 @@ func (s3a *S3ApiServer) UploadPartHandler(w http.ResponseWriter, r *s3Request) e
 	if err := checkPutHeaders(r.Header); err != nil {
 		return err
 	}
-	number, err := strconv.Atoi(r.URL.Query().Get("partNumber"))
-	if err != nil || number < 1 || number > maxPartNumber {
-		return errInvalidPartNumber
+	number, err := r.partNumber()
+	if err != nil {
+		return err
 	}
 	uploadID, err := r.uploadID()
 	if err != nil {
@@ -190,6 +200,10 @@ type checksumElement struct {
 	Value   string `xml:",chardata"`
 }
 
+func newChecksumElement(checksum *Checksum) checksumElement {
+	return checksumElement{xml.Name{Local: "Checksum" + checksum.Algorithm}, checksum.Value}
+}
+
 type completeMultipartUploadResult struct {
 	XMLName      xml.Name `xml:"CompleteMultipartUploadResult"`
 	XMLNS        string   `xml:"xmlns,attr"`
@@ -249,7 +263,7 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 		Bucket:       r.Bucket,
 		Key:          r.Key,
 		ETag:         `"` + object.ETag + `"`,
-		Checksum:     checksumElement{xml.Name{Local: "Checksum" + object.Checksum.Algorithm}, object.Checksum.Value},
+		Checksum:     newChecksumElement(object.Checksum),
 		ChecksumType: object.Checksum.kind(),
 	})
 	return nil
@@ -343,6 +357,7 @@ func joinParts(h http.Header, upload *UploadMetadata, parts []*PartMetadata) (*O
 	for _, part := range parts {
 		object.Size += part.Size
 		object.Chunks = append(object.Chunks, part.Chunks...)
+		object.Parts = append(object.Parts, ObjectPart{part.Number, part.Size, part.Checksum.Value})
 		etag, err := hex.DecodeString(part.ETag)
 		if err != nil {
 			return nil, fmt.Errorf("part %d has the ETag %q", part.Number, part.ETag)
@@ -437,4 +452,98 @@ func (s3a *S3ApiServer) AbortMultipartUploadHandler(w http.ResponseWriter, r *s3
 	s3a.discardChunks(r, chunks)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
+}
+
+type listPartsResult struct {
+	XMLName              xml.Name `xml:"ListPartsResult"`
+	XMLNS                string   `xml:"xmlns,attr"`
+	Bucket               string
+	Key                  string
+	UploadID             string `xml:"UploadId"`
+	StorageClass         string
+	PartNumberMarker     int
+	NextPartNumberMarker int
+	MaxParts             int
+	IsTruncated          bool
+	ChecksumAlgorithm    string       `xml:",omitempty"`
+	ChecksumType         string       `xml:",omitempty"`
+	Parts                []listedPart `xml:"Part"`
+}
+
+type listedPart struct {
+	PartNumber   int
+	LastModified string
+	ETag         string
+	Size         int64
+	Checksum     checksumElement
+}
+
+// ListPartsHandler serves ListParts. There are no accounts yet, so it leaves out
+// who owns the upload.
+//
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html
+func (s3a *S3ApiServer) ListPartsHandler(w http.ResponseWriter, r *s3Request) error {
+	if err := checkReadHeaders(r.Header); err != nil {
+		return err
+	}
+	uploadID, err := r.uploadID()
+	if err != nil {
+		return err
+	}
+	limit, err := r.queryNumber("max-parts", maxListedParts)
+	if err != nil {
+		return err
+	}
+	after, err := r.queryNumber("part-number-marker", 0)
+	if err != nil {
+		return err
+	}
+	limit = min(limit, maxListedParts)
+	upload, err := s3a.metadata.GetUpload(r.Context(), r.Bucket, r.Key, uploadID)
+	if err != nil {
+		return err
+	}
+	// One more tells whether there are more.
+	parts, err := s3a.metadata.ListParts(r.Context(), r.Bucket, r.Key, uploadID, after, limit+1)
+	if err != nil {
+		return err
+	}
+	result := listPartsResult{
+		XMLNS:                xmlNamespace,
+		Bucket:               r.Bucket,
+		Key:                  r.Key,
+		UploadID:             uploadID,
+		StorageClass:         "STANDARD",
+		PartNumberMarker:     after,
+		NextPartNumberMarker: after,
+		MaxParts:             limit,
+		IsTruncated:          len(parts) > limit && limit > 0,
+		ChecksumAlgorithm:    upload.ChecksumAlgorithm,
+		ChecksumType:         upload.ChecksumType,
+	}
+	for _, part := range parts[:min(limit, len(parts))] {
+		result.NextPartNumberMarker = part.Number
+		result.Parts = append(result.Parts, listedPart{
+			PartNumber:   part.Number,
+			LastModified: part.LastModified.UTC().Format("2006-01-02T15:04:05.000Z"),
+			ETag:         `"` + part.ETag + `"`,
+			Size:         part.Size,
+			Checksum:     newChecksumElement(part.Checksum),
+		})
+	}
+	writeDocument(w, http.StatusOK, result)
+	return nil
+}
+
+// queryNumber returns a number in the query that is not negative.
+func (r *s3Request) queryNumber(name string, missing int) (int, error) {
+	value := r.URL.Query().Get(name)
+	if value == "" {
+		return missing, nil
+	}
+	n, err := strconv.ParseUint(value, 10, 31)
+	if err != nil {
+		return 0, invalidArgument("Provided " + name + " not an integer or within integer range")
+	}
+	return int(n), nil
 }

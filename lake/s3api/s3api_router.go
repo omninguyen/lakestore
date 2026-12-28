@@ -21,6 +21,7 @@ const (
 	opCreateMultipartUpload   operation = "CreateMultipartUpload"
 	opGetObject               operation = "GetObject"
 	opHeadObject              operation = "HeadObject"
+	opListParts               operation = "ListParts"
 	opPutObject               operation = "PutObject"
 	opUploadPart              operation = "UploadPart"
 )
@@ -45,7 +46,7 @@ type handlerFunc func(w http.ResponseWriter, r *s3Request) error
 
 // readObjectOtherQueries are the query parameters that make a GET or HEAD on an
 // object something other than reading its current content: a different operation
-// (GetObjectAcl, ListParts, ...), or a version or part of the object. They are
+// (GetObjectAcl, GetObjectTagging, ...), or a version of the object. They are
 // refused, because ignoring them would return the wrong data. Any other
 // parameter that is not known is ignored.
 var readObjectOtherQueries = []string{
@@ -53,11 +54,9 @@ var readObjectOtherQueries = []string{
 	"annotation",
 	"attributes",
 	"legal-hold",
-	"partNumber",
 	"retention",
 	"tagging",
 	"torrent",
-	"uploadId",
 	"versionId",
 }
 
@@ -115,6 +114,9 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 	for _, name := range readObjectOtherQueries {
 		bucket.Methods(http.MethodGet, http.MethodHead).Path(objectPath).Queries(name, "").Handler(notImplemented)
 	}
+	bucket.Methods(http.MethodGet).Path(objectPath).Queries("uploadId", "").
+		Handler(s3a.handle(opListParts, s3a.ListPartsHandler))
+	bucket.Methods(http.MethodHead).Path(objectPath).Queries("uploadId", "").Handler(notImplemented)
 	bucket.Methods(http.MethodGet).Path(objectPath).Name(string(opGetObject)).
 		Handler(s3a.handle(opGetObject, s3a.GetObjectHandler))
 	bucket.Methods(http.MethodHead).Path(objectPath).Name(string(opHeadObject)).

@@ -601,3 +601,153 @@ func (s completionHook) CompleteUpload(ctx context.Context, bucket, key, uploadI
 	}
 	return errors.New("connection lost")
 }
+
+func TestListParts(t *testing.T) {
+	g := newTestGateway(t)
+	g.seaweed.addVolume(t, "7", nil)
+	query := g.createUpload(t)
+	for _, number := range []int{4, 1, 10000, 2} {
+		resp, body := g.put(t, fmt.Sprintf("/bkt/new?partNumber=%d&%s", number, query), strings.Repeat("x", number))
+		checkPut(t, "part", resp, body, "")
+	}
+	for _, tt := range []struct {
+		query         string
+		want          []int
+		marker, limit int
+		next          int
+		truncated     bool
+	}{
+		{"", []int{1, 2, 4, 10000}, 0, 1000, 10000, false},
+		{"&max-parts=4", []int{1, 2, 4, 10000}, 0, 4, 10000, false},
+		{"&max-parts=3", []int{1, 2, 4}, 0, 3, 4, true},
+		{"&max-parts=2&part-number-marker=1", []int{2, 4}, 1, 2, 4, true},
+		{"&max-parts=2&part-number-marker=3", []int{4, 10000}, 3, 2, 10000, false},
+		{"&part-number-marker=10000", nil, 10000, 1000, 10000, false},
+		{"&max-parts=0", nil, 0, 0, 0, false},
+		{"&max-parts=5000&x-id=ListParts", []int{1, 2, 4, 10000}, 0, 1000, 10000, false},
+	} {
+		resp, body := g.do(t, "GET", "/bkt/new?"+query+tt.query)
+		var result listPartsResult
+		if err := xml.Unmarshal([]byte(body), &result); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d, %s, %v", tt.query, resp.StatusCode, body, err)
+		}
+		var numbers []int
+		for _, part := range result.Parts {
+			numbers = append(numbers, part.PartNumber)
+		}
+		if !slices.Equal(numbers, tt.want) || result.PartNumberMarker != tt.marker || result.MaxParts != tt.limit || result.NextPartNumberMarker != tt.next || result.IsTruncated != tt.truncated {
+			t.Errorf("%s: %s", tt.query, body)
+		}
+		if result.Bucket != "bkt" || result.Key != "new" || "uploadId="+result.UploadID != query || result.StorageClass != "STANDARD" || strings.Contains(body, "<ChecksumType>") {
+			t.Errorf("%s: %s", tt.query, body)
+		}
+	}
+	part := g.upload(query).parts[2]
+	part.LastModified = time.Date(2026, 1, 2, 3, 4, 5, 6789000, time.UTC)
+	_, body := g.do(t, "GET", "/bkt/new?max-parts=1&part-number-marker=1&"+query)
+	if want := `<Part><PartNumber>2</PartNumber><LastModified>2026-01-02T03:04:05.006Z</LastModified><ETag>&#34;` + md5Hex("xx") + `&#34;</ETag><Size>2</Size><ChecksumCRC64NVME>` + checksumOf("CRC64NVME", "xx").Value + `</ChecksumCRC64NVME></Part>`; !strings.Contains(body, want) {
+		t.Errorf("%s, want %s", body, want)
+	}
+
+	chosen := g.createUpload(t, "x-amz-checksum-algorithm", "SHA256")
+	if _, body := g.do(t, "GET", "/bkt/new?"+chosen); !strings.Contains(body, "<ChecksumAlgorithm>SHA256</ChecksumAlgorithm><ChecksumType>COMPOSITE</ChecksumType></ListPartsResult>") {
+		t.Errorf("with a checksum: %s", body)
+	}
+
+	for _, tt := range []struct{ uri, code string }{
+		{"/bkt/new?max-parts=x&" + query, "InvalidArgument"},
+		{"/bkt/new?max-parts=-1&" + query, "InvalidArgument"},
+		{"/bkt/new?part-number-marker=9999999999&" + query, "InvalidArgument"},
+		{"/bkt/new?uploadId=x", "NoSuchUpload"},
+		{"/bkt/other?" + query, "NoSuchUpload"},
+		{"/other/new?" + query, "NoSuchBucket"},
+	} {
+		if resp, body := g.do(t, "GET", tt.uri); !strings.Contains(body, "<Code>"+tt.code+"<") {
+			t.Errorf("%s: status %d, %s", tt.uri, resp.StatusCode, body)
+		}
+	}
+	if _, body := g.do(t, "GET", "/bkt/new?"+query, "x-amz-expected-bucket-owner", "1"); !strings.Contains(body, "NotImplemented") {
+		t.Errorf("with an expected owner: %s", body)
+	}
+}
+
+func TestReadPart(t *testing.T) {
+	g := newTestGateway(t)
+	g.seaweed.addVolume(t, "7", nil)
+	data := randomData(2*testPartSize + 77)
+	numbers := []int{2, 3, 7}
+	parts := []string{data[:testPartSize], data[testPartSize : 2*testPartSize], data[2*testPartSize:]}
+	query := g.createUpload(t, "x-amz-checksum-algorithm", "CRC32", "x-amz-checksum-type", "FULL_OBJECT")
+	resp, body := g.complete(t, query, g.uploadParts(t, query, data, numbers...))
+	etag := checkCompleted(t, "upload", resp, body).ETag
+
+	check := func(name, wantBody, wantRange, wantParts, wantChecksum string, resp *http.Response, body string) {
+		t.Helper()
+		if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Range") != wantRange || resp.Header.Get("x-amz-mp-parts-count") != wantParts ||
+			resp.Header.Get("Content-Length") != strconv.Itoa(len(wantBody)) || resp.Header.Get("x-amz-checksum-crc32") != wantChecksum {
+			t.Errorf("%s: status %d, %v", name, resp.StatusCode, resp.Header)
+		}
+		if resp.Request.Method == "GET" && body != wantBody {
+			t.Errorf("%s: %d bytes of other data", name, len(body))
+		}
+		if kind := resp.Header.Get("x-amz-checksum-type"); (kind == "FULL_OBJECT") != (wantChecksum != "") {
+			t.Errorf("%s: checksum type %q", name, kind)
+		}
+	}
+	offset := 0
+	for i, part := range parts {
+		uri := fmt.Sprintf("/bkt/new?partNumber=%d&x-id=GetObject", numbers[i])
+		contentRange := fmt.Sprintf("bytes %d-%d/%d", offset, offset+len(part)-1, len(data))
+		for _, method := range []string{"GET", "HEAD"} {
+			resp, body := g.do(t, method, uri, "x-amz-checksum-mode", "ENABLED", "If-Match", etag)
+			check(method+" part", part, contentRange, "3", checksumOf("CRC32", part).Value, resp, body)
+			resp, body = g.do(t, method, uri)
+			check(method+" part without a checksum", part, contentRange, "3", "", resp, body)
+		}
+		resp, body := g.do(t, "GET", "/bkt/new", "x-amz-checksum-mode", "ENABLED", "Range", fmt.Sprintf("bytes=%d-%d", offset, offset+len(part)-1))
+		check("range of a part", part, contentRange, "", checksumOf("CRC32", part).Value, resp, body)
+		resp, body = g.do(t, "GET", "/bkt/new", "x-amz-checksum-mode", "ENABLED", "Range", fmt.Sprintf("bytes=%d-%d", offset, offset+len(part)-2))
+		check("almost a part", part[:len(part)-1], fmt.Sprintf("bytes %d-%d/%d", offset, offset+len(part)-2, len(data)), "", "", resp, body)
+		offset += len(part)
+	}
+
+	for _, tt := range []struct {
+		name, uri string
+		headers   []string
+		status    int
+		code      string
+	}{
+		{"missing part", "/bkt/new?partNumber=1", nil, 416, "InvalidPartNumber"},
+		{"after the last part", "/bkt/new?partNumber=8", nil, 416, "InvalidPartNumber"},
+		{"part 0", "/bkt/new?partNumber=0", nil, 400, "InvalidArgument"},
+		{"no number", "/bkt/new?partNumber", nil, 400, "InvalidArgument"},
+		{"with a range", "/bkt/new?partNumber=2", []string{"Range", "bytes=0-1"}, 400, "InvalidRequest"},
+		{"changed", "/bkt/new?partNumber=2", []string{"If-Match", `"x"`}, 412, "PreconditionFailed"},
+		{"part 2 of an object without parts", "/bkt/key?partNumber=2", nil, 416, "InvalidPartNumber"},
+	} {
+		resp, body := g.do(t, "GET", tt.uri, tt.headers...)
+		if resp.StatusCode != tt.status || !strings.Contains(body, "<Code>"+tt.code+"<") || (resp.Header.Get("Content-Range") != "") != (tt.status == 416) {
+			t.Errorf("%s: status %d, %v, %s", tt.name, resp.StatusCode, resp.Header, body)
+		}
+	}
+
+	g.put(t, "/bkt/new", "whole", "x-amz-checksum-crc32", checksumOf("CRC32", "whole").Value)
+	resp, body = g.do(t, "GET", "/bkt/new?partNumber=1", "x-amz-checksum-mode", "ENABLED")
+	check("part 1 of an object without parts", "whole", "bytes 0-4/5", "", checksumOf("CRC32", "whole").Value, resp, body)
+	g.put(t, "/bkt/new", "")
+	if resp, body = g.do(t, "GET", "/bkt/new?partNumber=1"); resp.StatusCode != http.StatusOK || body != "" || resp.Header.Get("Content-Range") != "" {
+		t.Errorf("part 1 of an empty object: status %d, %v", resp.StatusCode, resp.Header)
+	}
+
+	// The last part can be empty.
+	query = g.createUpload(t, "x-amz-checksum-algorithm", "CRC32")
+	resp, body = g.complete(t, query, g.uploadParts(t, query, data[:testPartSize], 1, 2))
+	checkCompleted(t, "empty part", resp, body)
+	resp, _ = g.do(t, "HEAD", "/bkt/new?partNumber=1", "x-amz-checksum-mode", "ENABLED")
+	if got, want := resp.Header.Get("x-amz-checksum-crc32"), checksumOf("CRC32", parts[0]).Value; got != want || resp.Header.Get("x-amz-checksum-type") != "COMPOSITE" {
+		t.Errorf("part of an object with a composite checksum: %v, want %s", resp.Header, want)
+	}
+	if resp, body = g.do(t, "GET", "/bkt/new?partNumber=2"); resp.StatusCode != http.StatusPartialContent || body != "" || resp.Header.Get("Content-Range") != "" || resp.Header.Get("x-amz-mp-parts-count") != "2" {
+		t.Errorf("empty part: status %d, %v", resp.StatusCode, resp.Header)
+	}
+}
