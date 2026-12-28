@@ -9,6 +9,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -56,7 +57,7 @@ func put(metadata, master string, chunkSize int64, contentType, path, bucket, ke
 		return nil, err
 	}
 	defer store.Close()
-	if err := store.CreateBucket(ctx, bucket); err != nil {
+	if err := store.CreateBucket(ctx, bucket); err != nil && !errors.Is(err, s3api.ErrBucketAlreadyOwnedByYou) {
 		return nil, err
 	}
 
@@ -82,7 +83,7 @@ func put(metadata, master string, chunkSize int64, contentType, path, bucket, ke
 		object.Chunks = append(object.Chunks, s3api.Chunk{FileID: fid, Size: int64(len(data))})
 	}
 	object.ETag = hex.EncodeToString(sum.Sum(nil))
-	return object, store.PutObject(ctx, bucket, key, object)
+	return object, store.PutObject(ctx, bucket, key, object, nil)
 }
 
 // upload stores data on a volume server and returns its file ID.

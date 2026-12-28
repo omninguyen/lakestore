@@ -58,25 +58,6 @@ func TestConfiguration(t *testing.T) {
 	}
 }
 
-func TestCreateBucketKeepsExisting(t *testing.T) {
-	s := openTestStore(t, t.TempDir())
-	defer s.Close()
-	var values []string
-	for range 2 {
-		if err := s.CreateBucket(t.Context(), "bkt"); err != nil {
-			t.Fatal(err)
-		}
-		value, err := s.db.Get(bucketKey("bkt"), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		values = append(values, string(value))
-	}
-	if values[0] != values[1] {
-		t.Errorf("bucket changed from %s to %s", values[0], values[1])
-	}
-}
-
 func TestStoreOpensOnce(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir)
@@ -135,16 +116,16 @@ func TestStoreAfterFailedSync(t *testing.T) {
 	}
 	object := store_test.NewObject("")
 	written := []string{"before"}
-	if err := s.PutObject(ctx, "bkt", "before", object); err != nil {
+	if err := s.PutObject(ctx, "bkt", "before", object, nil); err != nil {
 		t.Fatal(err)
 	}
 	fail = true
-	if err := s.PutObject(ctx, "bkt", "during", object); err == nil {
+	if err := s.PutObject(ctx, "bkt", "during", object, nil); err == nil {
 		t.Error("a write that was not synced succeeded")
 	}
 	for i := range 3 {
 		key := fmt.Sprint("after", i)
-		if s.PutObject(ctx, "bkt", key, object) == nil {
+		if s.PutObject(ctx, "bkt", key, object, nil) == nil {
 			written = append(written, key)
 		}
 	}
@@ -160,7 +141,7 @@ func TestStoreAfterFailedSync(t *testing.T) {
 			t.Errorf("%s was written, but after a restart: %v", key, err)
 		}
 	}
-	if err := s.PutObject(ctx, "bkt", "new", object); err != nil {
+	if err := s.PutObject(ctx, "bkt", "new", object, nil); err != nil {
 		t.Errorf("writing after a restart: %v", err)
 	}
 }
