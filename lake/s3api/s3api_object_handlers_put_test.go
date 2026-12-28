@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
@@ -517,14 +516,7 @@ func TestPutObjectCommit(t *testing.T) {
 func TestPutObjectSDK(t *testing.T) {
 	g := newTestGateway(t)
 	g.seaweed.addVolume(t, "7", nil)
-	s3a := &S3ApiServer{log: newTestLog(t), iam: testIAM(t), metadata: g.store, volumes: newTestVolumeClient(g.seaweed.master)}
-	g.Config.Handler = s3a.newRouter()
-	client := s3.New(s3.Options{
-		Region:       "us-east-1",
-		BaseEndpoint: aws.String(g.URL),
-		UsePathStyle: true,
-		Credentials:  credentials.NewStaticCredentialsProvider(testAccessKey, testSecretKey, ""),
-	})
+	client := g.signedClient(t)
 	data := randomData(testChunkSize + 1)
 	for _, algorithm := range append(types.ChecksumAlgorithm("").Values(), "") {
 		if algorithm == types.ChecksumAlgorithmMd5 || strings.HasPrefix(string(algorithm), "XXHASH") {

@@ -19,6 +19,7 @@ const (
 	opCompleteMultipartUpload operation = "CompleteMultipartUpload"
 	opCreateBucket            operation = "CreateBucket"
 	opCreateMultipartUpload   operation = "CreateMultipartUpload"
+	opDeleteObject            operation = "DeleteObject"
 	opGetObject               operation = "GetObject"
 	opHeadObject              operation = "HeadObject"
 	opListParts               operation = "ListParts"
@@ -132,6 +133,7 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 		handler handlerFunc
 	}{
 		{http.MethodPut, nil, opPutObject, s3a.PutObjectHandler},
+		{http.MethodDelete, nil, opDeleteObject, s3a.DeleteObjectHandler},
 		{http.MethodPost, []string{"uploads"}, opCreateMultipartUpload, s3a.CreateMultipartUploadHandler},
 		{http.MethodPut, []string{"partNumber", "uploadId"}, opUploadPart, s3a.UploadPartHandler},
 		{http.MethodPost, []string{"uploadId"}, opCompleteMultipartUpload, s3a.CompleteMultipartUploadHandler},
