@@ -514,6 +514,96 @@ func (s3a *S3ApiServer) ListPartsHandler(w http.ResponseWriter, r *s3Request) er
 	return nil
 }
 
+type listMultipartUploadsResult struct {
+	XMLName            xml.Name `xml:"ListMultipartUploadsResult"`
+	XMLNS              string   `xml:"xmlns,attr"`
+	Bucket             string
+	KeyMarker          string
+	UploadIDMarker     string `xml:"UploadIdMarker"`
+	NextKeyMarker      string `xml:",omitempty"`
+	NextUploadIDMarker string `xml:"NextUploadIdMarker,omitempty"`
+	Prefix             string
+	Delimiter          string `xml:",omitempty"`
+	MaxUploads         int
+	EncodingType       string `xml:",omitempty"`
+	IsTruncated        bool
+	Uploads            []listedUpload `xml:"Upload"`
+	CommonPrefixes     []commonPrefix
+}
+
+type listedUpload struct {
+	Key               string
+	UploadID          string `xml:"UploadId"`
+	Initiated         string
+	StorageClass      string
+	ChecksumAlgorithm string `xml:",omitempty"`
+	ChecksumType      string `xml:",omitempty"`
+}
+
+// ListMultipartUploadsHandler serves ListMultipartUploads. Like ListPartsHandler,
+// it leaves out who owns the uploads. Those of one key are in the order in which
+// they began, because their IDs are.
+//
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+func (s3a *S3ApiServer) ListMultipartUploadsHandler(w http.ResponseWriter, r *s3Request) error {
+	if err := checkReadHeaders(r.Header); err != nil {
+		return err
+	}
+	args, err := r.listArguments("key-marker", "max-uploads")
+	if err != nil {
+		return err
+	}
+	if args.Limit == 0 {
+		return invalidArgument("Argument max-uploads must be an integer from 1 to 1000")
+	}
+	afterID := ""
+	if args.After != "" { // S3 ignores the upload ID on its own
+		afterID = r.URL.Query().Get("upload-id-marker")
+	}
+	if afterID != "" && !uploadIDFormat.MatchString(afterID) {
+		return invalidArgument("Invalid uploadId marker")
+	}
+	query := args.ListQuery
+	query.Limit++ // to see whether there are more
+	uploads, err := s3a.metadata.ListUploads(r.Context(), r.Bucket, query, afterID)
+	if err != nil {
+		return err
+	}
+	result := listMultipartUploadsResult{
+		XMLNS:          xmlNamespace,
+		Bucket:         r.Bucket,
+		KeyMarker:      args.encode(args.After),
+		UploadIDMarker: afterID,
+		Prefix:         args.encode(args.Prefix),
+		Delimiter:      args.encode(args.Delimiter),
+		MaxUploads:     args.Limit,
+		EncodingType:   args.encodingType,
+	}
+	if len(uploads) > args.Limit {
+		uploads = uploads[:args.Limit]
+		last := uploads[args.Limit-1]
+		result.IsTruncated = true
+		result.NextKeyMarker = args.encode(last.Key)
+		result.NextUploadIDMarker = last.UploadID
+	}
+	for _, upload := range uploads {
+		if upload.CommonPrefix {
+			result.CommonPrefixes = append(result.CommonPrefixes, commonPrefix{args.encode(upload.Key)})
+			continue
+		}
+		result.Uploads = append(result.Uploads, listedUpload{
+			Key:               args.encode(upload.Key),
+			UploadID:          upload.UploadID,
+			Initiated:         formatTime(upload.Initiated),
+			StorageClass:      "STANDARD",
+			ChecksumAlgorithm: upload.ChecksumAlgorithm,
+			ChecksumType:      upload.ChecksumType,
+		})
+	}
+	writeDocument(w, http.StatusOK, result)
+	return nil
+}
+
 // queryNumber returns a number in the query that is not negative.
 func (r *s3Request) queryNumber(name string, missing int) (int, error) {
 	value := r.URL.Query().Get(name)

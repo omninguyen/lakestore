@@ -662,6 +662,112 @@ func TestListParts(t *testing.T) {
 	}
 }
 
+// The keys are those of the examples in the API reference.
+func TestListMultipartUploads(t *testing.T) {
+	g := newTestGateway(t)
+	started := time.Date(2026, 1, 2, 3, 4, 5, 6789000, time.UTC)
+	id := func(n int) string { return newUploadID(started.Add(time.Duration(n) * time.Second)) }
+	upload := func(key, id string) string {
+		return "<Upload><Key>" + key + "</Key><UploadId>" + id + "</UploadId><Initiated>2026-01-02T03:04:05.006Z</Initiated><StorageClass>STANDARD</StorageClass></Upload>"
+	}
+	prefix := func(prefix string) string {
+		return "<CommonPrefixes><Prefix>" + prefix + "</Prefix></CommonPrefixes>"
+	}
+	add := func(key, id string) {
+		if err := g.store.CreateUpload(t.Context(), "bkt", key, id, &UploadMetadata{Initiated: started}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(query, want string) {
+		t.Helper()
+		resp, body := g.do(t, "GET", "/bkt?uploads"+query)
+		want = xml.Header + `<ListMultipartUploadsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>bkt</Bucket>` + want + "</ListMultipartUploadsResult>"
+		if resp.StatusCode != http.StatusOK || body != want {
+			t.Errorf("%s: status %d\n got %s\nwant %s", query, resp.StatusCode, body, want)
+		}
+	}
+	check("", "<KeyMarker></KeyMarker><UploadIdMarker></UploadIdMarker><Prefix></Prefix><MaxUploads>1000</MaxUploads><IsTruncated>false</IsTruncated>")
+
+	old, second, other := id(0), id(1), id(2)
+	add("my-movie.m2ts", second)
+	add("my-movie.m2ts", old)
+	add("photos/2006/March/sample.jpg", other)
+	add("photos/2006/January/sample.jpg", other)
+	movies := upload("my-movie.m2ts", old) + upload("my-movie.m2ts", second)
+	check("&x-id=ListMultipartUploads", "<KeyMarker></KeyMarker><UploadIdMarker></UploadIdMarker><Prefix></Prefix><MaxUploads>1000</MaxUploads><IsTruncated>false</IsTruncated>"+
+		movies+upload("photos/2006/January/sample.jpg", other)+upload("photos/2006/March/sample.jpg", other))
+	check("&max-uploads=1&delimiter=/", "<KeyMarker></KeyMarker><UploadIdMarker></UploadIdMarker><NextKeyMarker>my-movie.m2ts</NextKeyMarker><NextUploadIdMarker>"+old+"</NextUploadIdMarker>"+
+		"<Prefix></Prefix><Delimiter>/</Delimiter><MaxUploads>1</MaxUploads><IsTruncated>true</IsTruncated>"+upload("my-movie.m2ts", old))
+	check("&delimiter=/&key-marker=my-movie.m2ts&upload-id-marker="+old, "<KeyMarker>my-movie.m2ts</KeyMarker><UploadIdMarker>"+old+"</UploadIdMarker>"+
+		"<Prefix></Prefix><Delimiter>/</Delimiter><MaxUploads>1000</MaxUploads><IsTruncated>false</IsTruncated>"+upload("my-movie.m2ts", second)+prefix("photos/"))
+	check("&delimiter=/&key-marker=my-movie.m2ts", "<KeyMarker>my-movie.m2ts</KeyMarker><UploadIdMarker></UploadIdMarker>"+
+		"<Prefix></Prefix><Delimiter>/</Delimiter><MaxUploads>1000</MaxUploads><IsTruncated>false</IsTruncated>"+prefix("photos/"))
+	check("&delimiter=/&prefix=photos/2006/&max-uploads=1", "<KeyMarker></KeyMarker><UploadIdMarker></UploadIdMarker><NextKeyMarker>photos/2006/January/</NextKeyMarker>"+
+		"<Prefix>photos/2006/</Prefix><Delimiter>/</Delimiter><MaxUploads>1</MaxUploads><IsTruncated>true</IsTruncated>"+prefix("photos/2006/January/"))
+	check("&delimiter=/&prefix=photos/2006/&max-uploads=5000&key-marker=photos/2006/January/", "<KeyMarker>photos/2006/January/</KeyMarker><UploadIdMarker></UploadIdMarker>"+
+		"<Prefix>photos/2006/</Prefix><Delimiter>/</Delimiter><MaxUploads>1000</MaxUploads><IsTruncated>false</IsTruncated>"+prefix("photos/2006/March/"))
+	check("&prefix=my&upload-id-marker=x", "<KeyMarker></KeyMarker><UploadIdMarker></UploadIdMarker>"+ // ignored without a key
+		"<Prefix>my</Prefix><MaxUploads>1000</MaxUploads><IsTruncated>false</IsTruncated>"+movies)
+
+	add("ảnh+/a b", old)
+	add("ảnh+/a c", old)
+	check("&encoding-type=url&max-uploads=1&prefix=ảnh%2B&delimiter=%20&key-marker=x%20y", "<KeyMarker>x%20y</KeyMarker><UploadIdMarker></UploadIdMarker>"+
+		"<Prefix>%E1%BA%A3nh%2B</Prefix><Delimiter>%20</Delimiter><MaxUploads>1</MaxUploads><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>"+prefix("%E1%BA%A3nh%2B/a%20"))
+	check("&encoding-type=url&max-uploads=1&prefix=ảnh", "<KeyMarker></KeyMarker><UploadIdMarker></UploadIdMarker><NextKeyMarker>%E1%BA%A3nh%2B/a%20b</NextKeyMarker><NextUploadIdMarker>"+old+"</NextUploadIdMarker>"+
+		"<Prefix>%E1%BA%A3nh</Prefix><MaxUploads>1</MaxUploads><EncodingType>url</EncodingType><IsTruncated>true</IsTruncated>"+upload("%E1%BA%A3nh%2B/a%20b", old))
+
+	query := g.createUpload(t, "x-amz-checksum-algorithm", "SHA256")
+	if _, body := g.do(t, "GET", "/bkt/?uploads&prefix=new"); !strings.Contains(body, "<UploadId>"+strings.TrimPrefix(query, "uploadId=")+"</UploadId>") || !strings.Contains(body, "<ChecksumAlgorithm>SHA256</ChecksumAlgorithm><ChecksumType>COMPOSITE</ChecksumType></Upload>") {
+		t.Errorf("with a checksum: %s", body)
+	}
+	for query, code := range map[string]string{
+		"/bkt?uploads&max-uploads=0":                     "InvalidArgument",
+		"/bkt?uploads&max-uploads=x":                     "InvalidArgument",
+		"/bkt?uploads&encoding-type=x":                   "InvalidArgument",
+		"/bkt?uploads&key-marker=a&upload-id-marker=%ff": "InvalidArgument",
+		"/bkt?uploads&key-marker=%ff":                    "InvalidURI",
+		"/other?uploads":                                 "NoSuchBucket",
+	} {
+		if resp, body := g.do(t, "GET", query); !strings.Contains(body, "<Code>"+code+"<") {
+			t.Errorf("%s: status %d, %s", query, resp.StatusCode, body)
+		}
+	}
+	if _, body := g.do(t, "GET", "/bkt?uploads", "x-amz-expected-bucket-owner", "1"); !strings.Contains(body, "NotImplemented") {
+		t.Errorf("with an expected owner: %s", body)
+	}
+}
+
+func TestListMultipartUploadsSDK(t *testing.T) {
+	g := newTestGateway(t)
+	client := g.signedClient(t)
+	want := make(map[string]string) // the keys, by upload ID
+	for i := range 25 {
+		key := fmt.Sprintf("ảnh+%d", i%10)
+		created, err := client.CreateMultipartUpload(t.Context(), &s3.CreateMultipartUploadInput{Bucket: aws.String("bkt"), Key: &key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[*created.UploadId] = key
+	}
+	got := make(map[string]string)
+	pages := s3.NewListMultipartUploadsPaginator(client, &s3.ListMultipartUploadsInput{Bucket: aws.String("bkt"), MaxUploads: aws.Int32(4)})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, upload := range page.Uploads {
+			if got[*upload.UploadId] != "" {
+				t.Errorf("%s is listed twice", *upload.UploadId)
+			}
+			got[*upload.UploadId] = *upload.Key
+		}
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("uploads: %v, want %v", got, want)
+	}
+}
+
 func TestReadPart(t *testing.T) {
 	g := newTestGateway(t)
 	g.seaweed.addVolume(t, "7", nil)

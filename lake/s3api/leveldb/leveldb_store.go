@@ -113,7 +113,19 @@ func objectKey(bucket, key string) []byte {
 
 // uploadKey sorts by key and then by upload ID, which has only hex digits.
 func uploadKey(bucket, key, uploadID string) []byte {
-	return []byte("upload/" + bucket + "/" + strings.ReplaceAll(key, "\x00", "\x00\xff") + "\x00" + uploadID)
+	return append(uploadPrefix(bucket, key), "\x00"+uploadID...)
+}
+
+// uploadPrefix is what the records of all uploads begin with whose keys begin
+// with prefix.
+func uploadPrefix(bucket, prefix string) []byte {
+	return []byte("upload/" + bucket + "/" + strings.ReplaceAll(prefix, "\x00", "\x00\xff"))
+}
+
+// splitUploadKey splits what follows the bucket in the result of uploadKey.
+func splitUploadKey(record []byte) (key, uploadID string) {
+	end := bytes.LastIndexByte(record, 0)
+	return strings.ReplaceAll(string(record[:end]), "\x00\xff", "\x00"), string(record[end+1:])
 }
 
 func partKey(uploadID string, number int) []byte {
