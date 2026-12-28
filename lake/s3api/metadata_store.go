@@ -1,19 +1,37 @@
 package s3api
 
 import (
+	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"sync"
+	"maps"
+	"os"
+	"slices"
+	"strings"
 	"time"
-
-	"github.com/syndtr/goleveldb/leveldb"
-	"github.com/syndtr/goleveldb/leveldb/filter"
-	"github.com/syndtr/goleveldb/leveldb/opt"
-	"github.com/syndtr/goleveldb/leveldb/storage"
 )
 
+// MetadataStore keeps the metadata of buckets and objects in a database. Each
+// kind of database has its own package below this one, whose tests run those of
+// the package store_test.
+//
+// S3 is strongly consistent, so every store must be: once a write returns, it
+// survives a crash and all gateways see it. Keys are arbitrary UTF-8 and differ
+// if any byte does.
+type MetadataStore interface {
+	// CreateBucket adds a bucket. It does nothing if the bucket exists.
+	CreateBucket(ctx context.Context, bucket string) error
+	// PutObject adds an object, or replaces the one with the same key. It
+	// returns ErrNoSuchBucket if there is no such bucket.
+	PutObject(ctx context.Context, bucket, key string, object *ObjectMetadata) error
+	// GetObject returns ErrNoSuchBucket or ErrNoSuchKey if there is no such
+	// object.
+	GetObject(ctx context.Context, bucket, key string) (*ObjectMetadata, error)
+	Close() error
+}
+
 // ObjectMetadata is everything the gateway knows about an object but its data.
+// Databases store it as JSON, so that it can be copied from one to another.
 type ObjectMetadata struct {
 	Size         int64             `json:"size"`
 	ETag         string            `json:"etag"` // without quotes
@@ -29,89 +47,69 @@ type Chunk struct {
 	Size   int64  `json:"size"`
 }
 
-type bucketMetadata struct {
+// BucketMetadata is what the gateway knows about a bucket, stored as JSON too.
+type BucketMetadata struct {
 	Created time.Time `json:"created"`
 }
 
-// MetadataStore keeps the metadata of buckets and objects in LevelDB. Only one
-// process can open it at a time.
+// OpenStoreFunc opens a metadata store. Its argument is the section of the
+// metadata configuration for this kind of database, or nil if there is none.
+type OpenStoreFunc func(config json.RawMessage) (MetadataStore, error)
+
+var metadataStores = make(map[string]OpenStoreFunc)
+
+// RegisterMetadataStore makes a kind of database available under a name. The
+// packages of the databases call it from init, so a program supports those it
+// imports.
+func RegisterMetadataStore(name string, open OpenStoreFunc) {
+	if _, ok := metadataStores[name]; ok || name == "store" {
+		panic("s3api: cannot register metadata store " + name)
+	}
+	metadataStores[name] = open
+}
+
+// OpenMetadataStore opens the store that the configuration file at path
+// selects. The file has a section for each database, for example:
 //
-// Object keys sort like S3 lists them, by their bytes. Nothing here relies on
-// more than an ordered key-value store, so that a distributed one can take over
-// with the same keys and values.
-type MetadataStore struct {
-	storage storage.Storage
-	db      *leveldb.DB
-	mu      sync.Mutex // for writes that depend on what they read
-}
-
-// LevelDB does not wait for the disk by default.
-var durable = &opt.WriteOptions{Sync: true}
-
-// OpenMetadataStore opens the store in the directory dir, and creates it if
-// there is none.
-func OpenMetadataStore(dir string) (*MetadataStore, error) {
-	files, err := storage.OpenFile(dir, false)
+//	{"store": "leveldb", "leveldb": {"dir": "/var/lib/lakestore"}}
+func OpenMetadataStore(path string) (MetadataStore, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("open metadata store %s: %w", dir, err)
+		return nil, fmt.Errorf("metadata configuration: %w", err)
 	}
-	s, err := newMetadataStore(files)
+	var name string
+	var sections map[string]json.RawMessage
+	if err = json.Unmarshal(data, &sections); err == nil && sections["store"] != nil {
+		err = json.Unmarshal(sections["store"], &name)
+	}
 	if err != nil {
-		files.Close()
-		return nil, fmt.Errorf("open metadata store %s: %w", dir, err)
+		return nil, fmt.Errorf("metadata configuration %s: %w", path, err)
 	}
-	return s, nil
-}
-
-func newMetadataStore(files storage.Storage) (*MetadataStore, error) {
-	// The sizes are those of SeaweedFS. The filter saves reading the disk for
-	// keys that do not exist.
-	db, err := leveldb.Open(&journalGuard{Storage: files}, &opt.Options{
-		BlockCacheCapacity: 32 << 20,
-		WriteBuffer:        16 << 20,
-		Filter:             filter.NewBloomFilter(8),
-	})
+	open, ok := metadataStores[name]
+	if !ok {
+		return nil, fmt.Errorf("metadata configuration %s: store is %q, but this program supports: %s",
+			path, name, strings.Join(slices.Sorted(maps.Keys(metadataStores)), ", "))
+	}
+	store, err := open(sections[name])
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open metadata store %s: %w", name, err)
 	}
-	return &MetadataStore{storage: files, db: db}, nil
+	return checkedStore{store}, nil
 }
 
-func (s *MetadataStore) Close() error {
-	return errors.Join(s.db.Close(), s.storage.Close())
+// checkedStore keeps invalid metadata out, whatever the database.
+type checkedStore struct {
+	MetadataStore
 }
 
-func bucketKey(bucket string) []byte {
-	return []byte("bucket/" + bucket)
-}
-
-// objectKey is unambiguous because bucket names cannot contain a slash.
-func objectKey(bucket, key string) []byte {
-	return []byte("object/" + bucket + "/" + key)
-}
-
-// CreateBucket adds a bucket. It does nothing if the bucket exists.
-func (s *MetadataStore) CreateBucket(bucket string) error {
+func (s checkedStore) CreateBucket(ctx context.Context, bucket string) error {
 	if !validBucketName(bucket) {
 		return errInvalidBucketName
 	}
-	value, err := json.Marshal(bucketMetadata{Created: time.Now().UTC()})
-	if err != nil {
-		return err
-	}
-	// Not a LevelDB transaction: those are slow, and one that fails can block
-	// all later writes.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	exists, err := s.db.Has(bucketKey(bucket), nil)
-	if err != nil || exists {
-		return err
-	}
-	return s.db.Put(bucketKey(bucket), value, durable)
+	return s.MetadataStore.CreateBucket(ctx, bucket)
 }
 
-// PutObject adds an object, or replaces the one with the same key.
-func (s *MetadataStore) PutObject(bucket, key string, object *ObjectMetadata) error {
+func (s checkedStore) PutObject(ctx context.Context, bucket, key string, object *ObjectMetadata) error {
 	if err := checkKey(key); err != nil {
 		return err
 	}
@@ -122,39 +120,5 @@ func (s *MetadataStore) PutObject(bucket, key string, object *ObjectMetadata) er
 	if size != object.Size {
 		return fmt.Errorf("the chunks hold %d bytes, but the object has %d", size, object.Size)
 	}
-	if err := s.checkBucket(bucket); err != nil {
-		return err
-	}
-	value, err := json.Marshal(object)
-	if err != nil {
-		return err
-	}
-	return s.db.Put(objectKey(bucket, key), value, durable)
-}
-
-// GetObject returns NoSuchBucket or NoSuchKey if there is no such object.
-func (s *MetadataStore) GetObject(bucket, key string) (*ObjectMetadata, error) {
-	value, err := s.db.Get(objectKey(bucket, key), nil)
-	if errors.Is(err, leveldb.ErrNotFound) {
-		if err := s.checkBucket(bucket); err != nil {
-			return nil, err
-		}
-		return nil, errNoSuchKey
-	}
-	if err != nil {
-		return nil, err
-	}
-	object := new(ObjectMetadata)
-	if err := json.Unmarshal(value, object); err != nil {
-		return nil, fmt.Errorf("metadata of %s/%s: %w", bucket, key, err)
-	}
-	return object, nil
-}
-
-func (s *MetadataStore) checkBucket(bucket string) error {
-	exists, err := s.db.Has(bucketKey(bucket), nil)
-	if err == nil && !exists {
-		return errNoSuchBucket
-	}
-	return err
+	return s.MetadataStore.PutObject(ctx, bucket, key, object)
 }

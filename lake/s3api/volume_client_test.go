@@ -170,7 +170,7 @@ func TestReadFailures(t *testing.T) {
 		"no server": {func(t *testing.T, g *testGateway) { g.seaweed.move("1") }, errServiceUnavailable, "no server"},
 		"lost":      {func(t *testing.T, g *testGateway) { g.seaweed.move("1", g.seaweed.addServer(t, nil)) }, errInternalError, "status 404"},
 		"unknown volume": {func(t *testing.T, g *testGateway) {
-			if err := g.store.PutObject("bkt", "key", &ObjectMetadata{Size: 1, Chunks: []Chunk{{"9,z", 1}}}); err != nil {
+			if err := g.store.PutObject(t.Context(), "bkt", "key", &ObjectMetadata{Size: 1, Chunks: []Chunk{{"9,z", 1}}}); err != nil {
 				t.Fatal(err)
 			}
 		}, errInternalError, "does not know"},
