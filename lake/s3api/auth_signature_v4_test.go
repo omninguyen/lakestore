@@ -134,8 +134,8 @@ func TestAuthenticateSDK(t *testing.T) {
 	wantCode("PutObjectAcl", err, "NotImplemented")
 	_, err = c.GetObjectAcl(t.Context(), &s3.GetObjectAclInput{Bucket: aws.String("bkt"), Key: aws.String("k")})
 	wantCode("GetObjectAcl", err, "NotImplemented")
-	_, err = c.ListBuckets(t.Context(), &s3.ListBucketsInput{})
-	wantCode("ListBuckets", err, "NotImplemented")
+	_, err = c.GetBucketPolicy(t.Context(), &s3.GetBucketPolicyInput{Bucket: aws.String("bkt")})
+	wantCode("GetBucketPolicy", err, "NotImplemented")
 }
 
 func TestAuthenticateRejects(t *testing.T) {

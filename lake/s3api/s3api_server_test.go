@@ -223,7 +223,7 @@ func TestAllRoutesAuthenticate(t *testing.T) {
 	var log bytes.Buffer
 	router := (&S3ApiServer{log: slog.New(slog.NewTextHandler(&log, nil)), iam: testIAM(t)}).newRouter()
 	for _, method := range []string{"GET", "HEAD", "PUT", "POST", "DELETE", "OPTIONS", "PATCH"} {
-		for _, uri := range []string{"/", "/bkt", "/bkt/", "/bkt/k", "/bkt/k?acl", "/bkt/k?versionId=v", "/bkt/k?uploads", "/bkt?delete", "/bkt/?delete", "/bkt?list-type=2", "/bkt/?list-type=2", "/bkt?versions", "/bkt/k?uploadId=u", "/bkt/k?partNumber=1&uploadId=u", "//k"} {
+		for _, uri := range []string{"/", "/bkt", "/bkt/", "/bkt/k", "/bkt/k?acl", "/bkt/k?versionId=v", "/bkt/k?uploads", "/bkt?delete", "/bkt/?delete", "/bkt?list-type=2", "/bkt/?list-type=2", "/bkt?versions", "/bkt?location", "/bkt/k?uploadId=u", "/bkt/k?partNumber=1&uploadId=u", "//k"} {
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, httptest.NewRequest(method, uri, nil))
 			denied := method == "HEAD" || strings.Contains(w.Body.String(), "<Code>AccessDenied</Code>")

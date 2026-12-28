@@ -4,8 +4,10 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 )
 
 const defaultRegion = "us-east-1"
@@ -64,6 +66,121 @@ func (s3a *S3ApiServer) CreateBucketHandler(w http.ResponseWriter, r *s3Request)
 	}
 	w.Header().Set("Location", "/"+r.Bucket)
 	w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+// HeadBucketHandler serves HeadBucket.
+//
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadBucket.html
+func (s3a *S3ApiServer) HeadBucketHandler(w http.ResponseWriter, r *s3Request) error {
+	if err := s3a.checkBucket(r); err != nil {
+		return err
+	}
+	w.Header().Set("x-amz-bucket-region", s3a.region)
+	w.Header().Set("x-amz-access-point-alias", "false")
+	w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+// locationConstraint is the result of GetBucketLocation. It is empty in the
+// default region.
+type locationConstraint struct {
+	XMLName xml.Name `xml:"LocationConstraint"`
+	XMLNS   string   `xml:"xmlns,attr"`
+	Region  string   `xml:",chardata"`
+}
+
+// GetBucketLocationHandler serves GetBucketLocation.
+//
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketLocation.html
+func (s3a *S3ApiServer) GetBucketLocationHandler(w http.ResponseWriter, r *s3Request) error {
+	if err := s3a.checkBucket(r); err != nil {
+		return err
+	}
+	result := locationConstraint{XMLNS: xmlNamespace}
+	if s3a.region != defaultRegion {
+		result.Region = s3a.region
+	}
+	writeDocument(w, http.StatusOK, result)
+	return nil
+}
+
+// checkBucket returns an error if the bucket of a read does not exist.
+func (s3a *S3ApiServer) checkBucket(r *s3Request) error {
+	if err := checkReadHeaders(r.Header); err != nil {
+		return err
+	}
+	_, err := s3a.metadata.GetBucket(r.Context(), r.Bucket)
+	return err
+}
+
+const maxListedBuckets = 10000
+
+type listBucketsResult struct {
+	XMLName           xml.Name                        `xml:"ListAllMyBucketsResult"`
+	XMLNS             string                          `xml:"xmlns,attr"`
+	Buckets           struct{ Bucket []listedBucket } // clients expect it even if there are none
+	Prefix            string                          `xml:",omitempty"`
+	ContinuationToken string                          `xml:",omitempty"`
+}
+
+type listedBucket struct {
+	Name         string
+	CreationDate string
+	BucketRegion string `xml:",omitempty"`
+}
+
+// ListBucketsHandler serves ListBuckets. There are no accounts yet, so it lists
+// all buckets, and leaves out who owns them.
+//
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html
+func (s3a *S3ApiServer) ListBucketsHandler(w http.ResponseWriter, r *s3Request) error {
+	query := r.URL.Query()
+	prefix := query.Get("prefix")
+	if !utf8.ValidString(prefix) {
+		return errInvalidURI
+	}
+	// The API reference calls it not supported to ask one region for the buckets
+	// in another.
+	region := query.Get("bucket-region")
+	if region != "" && region != s3a.region {
+		return invalidArgument("Argument bucket-region must be the region of this endpoint")
+	}
+	limit, err := r.queryNumber("max-buckets", maxListedBuckets)
+	if err != nil || limit < 1 || limit > maxListedBuckets {
+		return invalidArgument("Argument max-buckets must be an integer between 1 and 10000")
+	}
+	after := ""
+	if token := query.Get("continuation-token"); token != "" {
+		if after, err = parseContinuationToken(token); err != nil {
+			return err
+		}
+	}
+	// Clients that use none of these parameters do not know that there can be
+	// more pages.
+	paginated := prefix != "" || region != "" || query.Get("max-buckets") != "" || after != ""
+	if !paginated {
+		limit = math.MaxInt - 1
+	}
+
+	// One more tells whether there are more.
+	buckets, err := s3a.metadata.ListBuckets(r.Context(), prefix, after, limit+1)
+	if err != nil {
+		return err
+	}
+	result := listBucketsResult{XMLNS: xmlNamespace, Prefix: prefix}
+	if len(buckets) > limit {
+		buckets = buckets[:limit]
+		result.ContinuationToken = continuationToken(buckets[limit-1].Name)
+	}
+	for _, bucket := range buckets {
+		listed := listedBucket{Name: bucket.Name, CreationDate: formatTime(bucket.Created)}
+		if paginated {
+			listed.BucketRegion = s3a.region
+		}
+		result.Buckets.Bucket = append(result.Buckets.Bucket, listed)
+	}
+	writeDocument(w, http.StatusOK, result)
 	return nil
 }
 

@@ -133,7 +133,9 @@ func TestRoute(t *testing.T) {
 		{"GET", "/bkt/key?acl;x", errInvalidURI},
 		{"GET", "/bkt/key?acl=%zz", errInvalidURI},
 
-		{"GET", "/", errNotImplemented},
+		{"GET", "/?max-buckets=0", invalidArgument("")},
+		{"HEAD", "/", errNotImplemented},
+		{"PUT", "/", errNotImplemented},
 		{"GET", "//key", errNotImplemented},
 		{"GET", "/bkt?encoding-type=x", invalidArgument("")},
 		{"GET", "/bkt/?list-type=2&encoding-type=x", invalidArgument("")},
@@ -142,6 +144,7 @@ func TestRoute(t *testing.T) {
 		{"GET", "/bkt?versions", errNotImplemented},
 		{"GET", "/bkt/?versions&list-type=2", errNotImplemented},
 		{"GET", "/bkt/?policy=", errNotImplemented},
+		{"HEAD", "/bkt?policy", errNotImplemented},
 		{"HEAD", "/bkt/key?versionId=v", errNotImplemented},
 		{"PUT", "/bkt/key?acl", errNotImplemented},
 		{"PUT", "/bkt/key?partNumber=1", errNotImplemented},
