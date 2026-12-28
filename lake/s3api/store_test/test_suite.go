@@ -229,6 +229,7 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 		}
 	})
 
+	t.Run("Delete", func(t *testing.T) { testDelete(t, s) })
 	t.Run("Upload", func(t *testing.T) { testUpload(t, s) })
 	t.Run("CompleteUpload", func(t *testing.T) { testCompleteUpload(t, s) })
 	t.Run("ConcurrentCompletion", func(t *testing.T) { testConcurrentCompletion(t, s) })
@@ -246,6 +247,9 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 	})
 
 	t.Run("Reopen", func(t *testing.T) {
+		if err := s.DeleteObject(ctx, "bkt2", "counter", nil); err != nil {
+			t.Fatal(err)
+		}
 		checkGarbage(t, s)
 		if err := s.PutObject(ctx, "bkt", keys[0], NewObject("0"), nil); err != nil {
 			t.Fatal(err)
@@ -255,6 +259,9 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 		}
 		s := open(t)
 		check(t, s)
+		if _, err := s.GetObject(ctx, "bkt2", "counter"); !errors.Is(err, s3api.ErrNoSuchKey) {
+			t.Errorf("GetObject of a deleted object: %v", err)
+		}
 		checkGarbage(t, s, "0")
 		if err := s.AbortUpload(ctx, "bkt", "k", uploadID(0)); err != nil {
 			t.Errorf("AbortUpload of an older upload: %v", err)
@@ -264,6 +271,65 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 			t.Error(err)
 		}
 	})
+}
+
+func testDelete(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	checkGarbage(t, s)
+	keys := []string{"del", "del/", "del//", "del\x00", "Del"}
+	for _, key := range keys {
+		if err := s.PutObject(ctx, "bkt2", key, NewObject(key), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused := errors.New("refused")
+	for _, tt := range []struct {
+		key     string
+		check   error
+		current *s3api.ObjectMetadata
+		want    error
+	}{
+		{"de", nil, nil, nil},
+		{"de", refused, nil, refused},
+		{"del", refused, NewObject("del"), refused},
+		{"del", nil, NewObject("del"), nil},
+		{"del", nil, nil, nil},
+	} {
+		calls := 0
+		err := s.DeleteObject(ctx, "bkt2", tt.key, func(current *s3api.ObjectMetadata) error {
+			calls++
+			if !reflect.DeepEqual(current, tt.current) {
+				t.Errorf("DeleteObject(%q) checked %v, want %v", tt.key, current, tt.current)
+			}
+			return tt.check
+		})
+		if !errors.Is(err, tt.want) || calls == 0 {
+			t.Errorf("DeleteObject(%q): %v after %d checks, want %v", tt.key, err, calls, tt.want)
+		}
+	}
+	checkGarbage(t, s, "del")
+	for i, key := range keys {
+		if got, err := s.GetObject(ctx, "bkt2", key); (err == nil) != (i > 0) || i == 0 && !errors.Is(err, s3api.ErrNoSuchKey) {
+			t.Errorf("GetObject(%q) after %q was deleted: %v, %v", key, keys[0], got, err)
+		}
+		for range 2 {
+			if err := s.DeleteObject(ctx, "bkt2", key, nil); err != nil {
+				t.Errorf("DeleteObject(%q): %v", key, err)
+			}
+		}
+	}
+	checkGarbage(t, s, keys[1:]...)
+	if err := s.DeleteObject(ctx, "other", "k", func(*s3api.ObjectMetadata) error { return refused }); !errors.Is(err, s3api.ErrNoSuchBucket) {
+		t.Errorf("DeleteObject in a missing bucket: %v", err)
+	}
+	if err := s.PutObject(ctx, "bkt2", "del", NewObject("again"), func(current *s3api.ObjectMetadata) error {
+		if current != nil {
+			t.Errorf("a deleted object is current: %v", current)
+		}
+		return nil
+	}); err != nil {
+		t.Error(err)
+	}
 }
 
 // uploadID returns a different upload ID for each number.
@@ -635,6 +701,11 @@ func testGarbageOfRaces(t *testing.T, s s3api.MetadataStore) {
 				if err := s.PutObject(ctx, "bkt2", "busy", NewObject(fmt.Sprintf("%d-%d", i, j)), check); err != nil {
 					t.Errorf("PutObject: %v", err)
 				}
+				if j%4 == 3 {
+					if err := s.DeleteObject(ctx, "bkt2", "busy", nil); err != nil {
+						t.Errorf("DeleteObject: %v", err)
+					}
+				}
 				if j == 5 {
 					err := s.CompleteUpload(ctx, "bkt2", "busy", id, func(parts []*s3api.PartMetadata, _ *s3api.ObjectMetadata) (*s3api.ObjectMetadata, error) {
 						return NewObject(parts[0].ETag), nil
@@ -648,7 +719,9 @@ func testGarbageOfRaces(t *testing.T, s s3api.MetadataStore) {
 	}
 	wg.Wait()
 	current, err := s.GetObject(ctx, "bkt2", "busy")
-	if err != nil {
+	if errors.Is(err, s3api.ErrNoSuchKey) {
+		current = NewObject("none")
+	} else if err != nil {
 		t.Fatal(err)
 	}
 	checkGarbage(t, s, slices.DeleteFunc(written, func(etag string) bool { return etag == current.ETag })...)

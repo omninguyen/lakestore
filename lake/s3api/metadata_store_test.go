@@ -78,6 +78,25 @@ func (s *memoryStore) GetObject(_ context.Context, bucket, key string) (*ObjectM
 	return nil, ErrNoSuchKey
 }
 
+func (s *memoryStore) DeleteObject(_ context.Context, bucket, key string, check func(*ObjectMetadata) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.buckets[bucket] == nil {
+		return ErrNoSuchBucket
+	}
+	current := s.buckets[bucket][key]
+	if check != nil {
+		if err := check(current); err != nil {
+			return err
+		}
+	}
+	if current != nil {
+		s.addGarbage(NewGarbage(current.Chunks))
+		delete(s.buckets[bucket], key)
+	}
+	return nil
+}
+
 func (s *memoryStore) CreateUpload(_ context.Context, bucket, key, uploadID string, upload *UploadMetadata) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

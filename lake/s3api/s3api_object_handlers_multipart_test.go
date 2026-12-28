@@ -323,14 +323,7 @@ func TestCompleteMultipartUploadSDK(t *testing.T) {
 func TestMultipartUploadSDK(t *testing.T) {
 	g := newTestGateway(t)
 	volume := g.seaweed.addVolume(t, "7", nil)
-	s3a := &S3ApiServer{log: newTestLog(t), iam: testIAM(t), metadata: g.store, volumes: newTestVolumeClient(g.seaweed.master)}
-	g.Config.Handler = s3a.newRouter()
-	client := s3.New(s3.Options{
-		Region:       "us-east-1",
-		BaseEndpoint: aws.String(g.URL),
-		UsePathStyle: true,
-		Credentials:  credentials.NewStaticCredentialsProvider(testAccessKey, testSecretKey, ""),
-	})
+	client := g.signedClient(t)
 	bucket, key := aws.String("bkt"), aws.String("a//b ảnh+1")
 	upload, err := client.CreateMultipartUpload(t.Context(), &s3.CreateMultipartUploadInput{Bucket: bucket, Key: key, ChecksumAlgorithm: types.ChecksumAlgorithmCrc32})
 	if err != nil || *upload.Key != *key || upload.ChecksumType != types.ChecksumTypeComposite {
