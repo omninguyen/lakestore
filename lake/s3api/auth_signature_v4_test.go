@@ -15,6 +15,7 @@ import (
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 )
 
@@ -130,8 +131,8 @@ func TestAuthenticateSDK(t *testing.T) {
 	wantCode("wrong region", err, "AuthorizationHeaderMalformed")
 
 	// Signed requests with a body, or to other routes, authenticate as well.
-	_, err = c.PutObject(t.Context(), &s3.PutObjectInput{Bucket: aws.String("bkt"), Key: aws.String("k"), Body: strings.NewReader("data")})
-	wantCode("PutObject", err, "NotImplemented")
+	_, err = c.PutObjectAcl(t.Context(), &s3.PutObjectAclInput{Bucket: aws.String("bkt"), Key: aws.String("k"), AccessControlPolicy: &types.AccessControlPolicy{}})
+	wantCode("PutObjectAcl", err, "NotImplemented")
 	_, err = c.GetObjectAcl(t.Context(), &s3.GetObjectAclInput{Bucket: aws.String("bkt"), Key: aws.String("k")})
 	wantCode("GetObjectAcl", err, "NotImplemented")
 	_, err = c.ListBuckets(t.Context(), &s3.ListBucketsInput{})

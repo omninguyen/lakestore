@@ -4,18 +4,23 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"hash"
 	"io"
+	"net/http"
+	"os"
 	"strings"
+	"time"
 )
 
 // verifiedBody returns the request body. If the client signed the hash of the
 // body, reading it to the end fails unless the hash is right. The signature
 // alone does not cover the body.
-func (r *s3Request) verifiedBody() (io.Reader, error) {
+func (r *s3Request) verifiedBody(w http.ResponseWriter) (io.Reader, error) {
+	body := &bodyReader{r.Body, http.NewResponseController(w)}
 	want := r.Header.Get("X-Amz-Content-Sha256")
 	if want == "" || want == unsignedPayload {
-		return r.Body, nil
+		return body, nil
 	}
 	if strings.HasPrefix(want, "STREAMING-") {
 		return nil, errNotImplemented
@@ -24,7 +29,32 @@ func (r *s3Request) verifiedBody() (io.Reader, error) {
 	if err != nil || len(sum) != sha256.Size {
 		return nil, errInvalidContentSHA256
 	}
-	return &sha256Verifier{r: r.Body, hash: sha256.New(), want: sum}, nil
+	return &sha256Verifier{r: body, hash: sha256.New(), want: sum}, nil
+}
+
+// bodyTimeout is how long to wait for a client that has stopped sending.
+var bodyTimeout = 30 * time.Second
+
+// bodyReader reads a request body and turns failures into S3 errors.
+type bodyReader struct {
+	body io.Reader
+	conn *http.ResponseController
+}
+
+func (b *bodyReader) Read(p []byte) (int, error) {
+	// This fails without a connection that has deadlines, as in some tests.
+	b.conn.SetReadDeadline(time.Now().Add(bodyTimeout))
+	n, err := b.body.Read(p)
+	switch {
+	case err == io.EOF:
+		// The server is reading now, to notice when the client leaves.
+		b.conn.SetReadDeadline(time.Time{})
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		err = errRequestTimeout
+	case err != nil:
+		err = errIncompleteBody
+	}
+	return n, err
 }
 
 type sha256Verifier struct {
