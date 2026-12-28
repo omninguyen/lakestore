@@ -19,11 +19,16 @@ import (
 // survives a crash and all gateways see it. Keys are arbitrary UTF-8 and differ
 // if any byte does.
 type MetadataStore interface {
-	// CreateBucket adds a bucket. It does nothing if the bucket exists.
+	// CreateBucket adds a bucket. It returns ErrBucketAlreadyOwnedByYou if the
+	// bucket exists.
 	CreateBucket(ctx context.Context, bucket string) error
 	// PutObject adds an object, or replaces the one with the same key. It
 	// returns ErrNoSuchBucket if there is no such bucket.
-	PutObject(ctx context.Context, bucket, key string, object *ObjectMetadata) error
+	//
+	// If check is not nil, it gets the current object, or nil if there is none,
+	// and an error from it is returned instead of writing. No other write to
+	// the key may come in between. A store may call check more than once.
+	PutObject(ctx context.Context, bucket, key string, object *ObjectMetadata, check func(current *ObjectMetadata) error) error
 	// GetObject returns ErrNoSuchBucket or ErrNoSuchKey if there is no such
 	// object.
 	GetObject(ctx context.Context, bucket, key string) (*ObjectMetadata, error)
@@ -109,7 +114,7 @@ func (s checkedStore) CreateBucket(ctx context.Context, bucket string) error {
 	return s.MetadataStore.CreateBucket(ctx, bucket)
 }
 
-func (s checkedStore) PutObject(ctx context.Context, bucket, key string, object *ObjectMetadata) error {
+func (s checkedStore) PutObject(ctx context.Context, bucket, key string, object *ObjectMetadata, check func(current *ObjectMetadata) error) error {
 	if err := checkKey(key); err != nil {
 		return err
 	}
@@ -120,5 +125,5 @@ func (s checkedStore) PutObject(ctx context.Context, bucket, key string, object 
 	if size != object.Size {
 		return fmt.Errorf("the chunks hold %d bytes, but the object has %d", size, object.Size)
 	}
-	return s.MetadataStore.PutObject(ctx, bucket, key, object)
+	return s.MetadataStore.PutObject(ctx, bucket, key, object, check)
 }

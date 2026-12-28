@@ -20,17 +20,22 @@ func (e *s3Error) Error() string { return e.Code + ": " + e.Message }
 // messages unless there is something more specific to say:
 // https://docs.aws.amazon.com/AmazonS3/latest/API/API_Error.html
 var (
-	errInternalError      = &s3Error{"InternalError", "We encountered an internal error. Please try again.", http.StatusInternalServerError}
-	errInvalidBucketName  = &s3Error{"InvalidBucketName", "The specified bucket is not valid.", http.StatusBadRequest}
-	errInvalidURI         = &s3Error{"InvalidURI", "Couldn't parse the specified URI.", http.StatusBadRequest}
-	errInvalidRange       = &s3Error{"InvalidRange", "The requested range cannot be satisfied.", http.StatusRequestedRangeNotSatisfiable}
-	errKeyTooLong         = &s3Error{"KeyTooLongError", "Your key is too long.", http.StatusBadRequest}
-	ErrNoSuchBucket       = &s3Error{"NoSuchBucket", "The specified bucket does not exist.", http.StatusNotFound}
-	ErrNoSuchKey          = &s3Error{"NoSuchKey", "The specified key does not exist.", http.StatusNotFound}
-	errNotImplemented     = &s3Error{"NotImplemented", "A header you provided implies functionality that is not implemented.", http.StatusNotImplemented}
-	errPreconditionFailed = &s3Error{"PreconditionFailed", "At least one of the preconditions you specified did not hold.", http.StatusPreconditionFailed}
-	errServiceUnavailable = &s3Error{"ServiceUnavailable", "Service is unable to handle request.", http.StatusServiceUnavailable}
-	errSlowDown           = &s3Error{"SlowDown", "Reduce your request rate.", http.StatusServiceUnavailable}
+	ErrBucketAlreadyOwnedByYou   = &s3Error{"BucketAlreadyOwnedByYou", "The bucket you tried to create already exists, and you own it.", http.StatusConflict}
+	errContentSHA256Mismatch     = &s3Error{"XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.", http.StatusBadRequest}
+	errInternalError             = &s3Error{"InternalError", "We encountered an internal error. Please try again.", http.StatusInternalServerError}
+	errInvalidBucketName         = &s3Error{"InvalidBucketName", "The specified bucket is not valid.", http.StatusBadRequest}
+	errInvalidURI                = &s3Error{"InvalidURI", "Couldn't parse the specified URI.", http.StatusBadRequest}
+	errInvalidContentSHA256      = &s3Error{"InvalidArgument", "x-amz-content-sha256 must be UNSIGNED-PAYLOAD or a valid sha256 value.", http.StatusBadRequest}
+	errInvalidLocationConstraint = &s3Error{"InvalidLocationConstraint", "The specified location constraint is not valid.", http.StatusBadRequest}
+	errInvalidRange              = &s3Error{"InvalidRange", "The requested range cannot be satisfied.", http.StatusRequestedRangeNotSatisfiable}
+	errKeyTooLong                = &s3Error{"KeyTooLongError", "Your key is too long.", http.StatusBadRequest}
+	errMalformedXML              = &s3Error{"MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema.", http.StatusBadRequest}
+	ErrNoSuchBucket              = &s3Error{"NoSuchBucket", "The specified bucket does not exist.", http.StatusNotFound}
+	ErrNoSuchKey                 = &s3Error{"NoSuchKey", "The specified key does not exist.", http.StatusNotFound}
+	errNotImplemented            = &s3Error{"NotImplemented", "A header you provided implies functionality that is not implemented.", http.StatusNotImplemented}
+	errPreconditionFailed        = &s3Error{"PreconditionFailed", "At least one of the preconditions you specified did not hold.", http.StatusPreconditionFailed}
+	errServiceUnavailable        = &s3Error{"ServiceUnavailable", "Service is unable to handle request.", http.StatusServiceUnavailable}
+	errSlowDown                  = &s3Error{"SlowDown", "Reduce your request rate.", http.StatusServiceUnavailable}
 )
 
 // Authentication errors.
