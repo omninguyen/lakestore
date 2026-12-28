@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strings"
@@ -230,6 +231,8 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 	})
 
 	t.Run("Delete", func(t *testing.T) { testDelete(t, s) })
+	t.Run("List", func(t *testing.T) { testList(t, s) })
+	t.Run("ListDuringWrites", func(t *testing.T) { testListDuringWrites(t, s) })
 	t.Run("Upload", func(t *testing.T) { testUpload(t, s) })
 	t.Run("CompleteUpload", func(t *testing.T) { testCompleteUpload(t, s) })
 	t.Run("ConcurrentCompletion", func(t *testing.T) { testConcurrentCompletion(t, s) })
@@ -330,6 +333,184 @@ func testDelete(t *testing.T, s s3api.MetadataStore) {
 	}); err != nil {
 		t.Error(err)
 	}
+}
+
+// listed returns what a list says about an object, or a common prefix if that is
+// nil.
+func listed(key string, object *s3api.ObjectMetadata) s3api.ListedObject {
+	if object == nil {
+		return s3api.ListedObject{Key: key, CommonPrefix: true}
+	}
+	return s3api.ListedObject{Key: key, Size: object.Size, ETag: object.ETag, LastModified: object.LastModified, Checksum: object.Checksum}
+}
+
+// selected returns what a query selects from keys, which are sorted. Unlike a
+// store, it goes through all of them.
+func selected(keys []string, query s3api.ListQuery) []s3api.ListedObject {
+	var list []s3api.ListedObject
+	seen := make(map[string]bool)
+	for _, key := range keys {
+		rest, ok := strings.CutPrefix(key, query.Prefix)
+		if !ok {
+			continue
+		}
+		item := listed(key, NewObject(key))
+		if query.Delimiter != "" && strings.Contains(rest, query.Delimiter) {
+			item = listed(query.Prefix+strings.SplitAfterN(rest, query.Delimiter, 2)[0], nil)
+		}
+		if item.Key > query.After && !seen[item.Key] && len(list) < query.Limit {
+			seen[item.Key] = true
+			list = append(list, item)
+		}
+	}
+	return list
+}
+
+func testList(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	for _, bucket := range []string{"list", "list-2", "list0", "lis", "list.none"} {
+		if err := s.CreateBucket(ctx, bucket); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The texts have what sorts first and last, and what a database could take
+	// for a separator.
+	random := rand.New(rand.NewPCG(1, 2))
+	text := func(maxParts int) string {
+		parts := []string{"a", "b", "/", "//", "\x00", "\x01", "\xf4\x8f\xbf\xbf", "é", "/a", "0"}
+		var b strings.Builder
+		for range random.IntN(maxParts + 1) {
+			b.WriteString(parts[random.IntN(len(parts))])
+		}
+		return b.String()
+	}
+	keys := map[string]bool{"a/": true, "a": true, "a/b/c": true}
+	for len(keys) < 300 {
+		if key := text(6); key != "" {
+			keys[key] = true
+		}
+	}
+	sorted := slices.Sorted(maps.Keys(keys))
+	for key := range keys {
+		if err := s.PutObject(ctx, "list", key, NewObject(key), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bucket := range []string{"list-2", "list0", "lis"} { // sort around it
+		if err := s.PutObject(ctx, bucket, "a/other", NewObject("other"), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	list := func(query s3api.ListQuery) []s3api.ListedObject {
+		t.Helper()
+		got, err := s.ListObjects(ctx, "list", query)
+		if err != nil {
+			t.Fatalf("ListObjects(%+v): %v", query, err)
+		}
+		var items []s3api.ListedObject
+		for _, item := range got {
+			items = append(items, *item)
+		}
+		if want := selected(sorted, query); !reflect.DeepEqual(items, want) {
+			t.Fatalf("ListObjects(%+v) = %.500v, want %.500v", query, items, want)
+		}
+		return items
+	}
+	list(s3api.ListQuery{Limit: 1})
+	list(s3api.ListQuery{Limit: 1000})
+	for range 2000 {
+		query := s3api.ListQuery{Prefix: text(2), Delimiter: text(1), After: text(4), Limit: 1 + random.IntN(20)}
+		if random.IntN(2) == 0 {
+			query.After = query.Prefix + query.After
+		}
+		list(query)
+	}
+	for _, delimiter := range []string{"", "/", "a", "//", "/a"} { // page by page
+		query := s3api.ListQuery{Delimiter: delimiter, Limit: 7}
+		var all []s3api.ListedObject
+		for {
+			page := list(query)
+			all = append(all, page...)
+			if len(page) < query.Limit {
+				break
+			}
+			query.After = page[len(page)-1].Key
+		}
+		if want := selected(sorted, s3api.ListQuery{Delimiter: delimiter, Limit: math.MaxInt}); !reflect.DeepEqual(all, want) {
+			t.Errorf("pages with delimiter %q have %d items, want %d", delimiter, len(all), len(want))
+		}
+	}
+
+	for _, query := range []s3api.ListQuery{{Limit: 1}, {Prefix: "a", Delimiter: "/", After: "a", Limit: 1000}} {
+		if got, err := s.ListObjects(ctx, "list.none", query); len(got) != 0 || err != nil {
+			t.Errorf("ListObjects(%+v) of an empty bucket = %v, %v", query, got, err)
+		}
+		if got, err := s.ListObjects(ctx, "other", query); len(got) != 0 || !errors.Is(err, s3api.ErrNoSuchBucket) {
+			t.Errorf("ListObjects(%+v) of a missing bucket = %v, %v", query, got, err)
+		}
+	}
+}
+
+// testListDuringWrites checks that the objects that are there all the time are
+// listed once, whatever happens to others between the pages.
+func testListDuringWrites(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	if err := s.CreateBucket(ctx, "changing"); err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for i := range 50 {
+		key := fmt.Sprintf("%02d", i)
+		want = append(want, key)
+		if err := s.PutObject(ctx, "changing", key, NewObject(key), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for writer := range 4 {
+		wg.Go(func() {
+			for i := 0; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				key := fmt.Sprintf("%02d/%d", (i*7+writer)%50, writer)
+				if err := s.PutObject(ctx, "changing", key, NewObject(key), nil); err != nil {
+					t.Errorf("PutObject: %v", err)
+				}
+				if err := s.DeleteObject(ctx, "changing", key, nil); err != nil {
+					t.Errorf("DeleteObject: %v", err)
+				}
+			}
+		})
+	}
+	for range 20 {
+		var got []string
+		query := s3api.ListQuery{Limit: 3}
+		for {
+			page, err := s.ListObjects(ctx, "changing", query)
+			if err != nil {
+				t.Errorf("ListObjects: %v", err)
+			}
+			for _, object := range page {
+				query.After = object.Key
+				if !strings.Contains(object.Key, "/") {
+					got = append(got, object.Key)
+				}
+			}
+			if len(page) < query.Limit {
+				break
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("listed %v, want %v", got, want)
+		}
+	}
+	close(done)
+	wg.Wait()
 }
 
 // uploadID returns a different upload ID for each number.

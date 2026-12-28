@@ -42,6 +42,10 @@ type MetadataStore interface {
 	// DeleteObject removes an object. It is not an error if there is none. The
 	// rest, including check, is as for PutObject.
 	DeleteObject(ctx context.Context, bucket, key string, check func(current *ObjectMetadata) error) error
+	// ListObjects returns the objects and common prefixes that a query selects,
+	// in the order of their keys. It returns ErrNoSuchBucket if there is no such
+	// bucket.
+	ListObjects(ctx context.Context, bucket string, query ListQuery) ([]*ListedObject, error)
 
 	// CreateUpload adds a multipart upload. The ID differs from that of any
 	// other upload. It returns ErrNoSuchBucket if there is no such bucket.
@@ -97,6 +101,41 @@ type ObjectMetadata struct {
 	Chunks       []Chunk           `json:"chunks,omitempty"`   // in the order of the data
 	UploadID     string            `json:"uploadId,omitempty"` // if it was uploaded in parts
 	Parts        []ObjectPart      `json:"parts,omitempty"`    // these parts, in the order of the data
+}
+
+// ListQuery selects keys in a bucket. Keys sort by their bytes.
+type ListQuery struct {
+	Prefix string // only keys that begin with it
+	// If a key has the delimiter after the prefix, the list has only its common
+	// prefix, which ends with the first delimiter, once for all such keys.
+	// There are no common prefixes if this is empty.
+	Delimiter string
+	After     string // only keys and common prefixes that sort after it
+	Limit     int    // of keys and common prefixes together, not 0
+}
+
+// CommonPrefix returns the common prefix that stands for a key with the prefix
+// of the query, if there is one.
+func (q *ListQuery) CommonPrefix(key string) (prefix string, ok bool) {
+	if q.Delimiter == "" {
+		return "", false
+	}
+	i := strings.Index(key[len(q.Prefix):], q.Delimiter)
+	if i < 0 {
+		return "", false
+	}
+	return key[:len(q.Prefix)+i+len(q.Delimiter)], true
+}
+
+// ListedObject is what a list says about an object. The names in JSON are those
+// in ObjectMetadata, so that a store can read its records of objects as this.
+type ListedObject struct {
+	Key          string    `json:"-"`
+	CommonPrefix bool      `json:"-"` // Key is a common prefix, and the rest is empty
+	Size         int64     `json:"size"`
+	ETag         string    `json:"etag"` // without quotes
+	LastModified time.Time `json:"lastModified"`
+	Checksum     *Checksum `json:"checksum,omitempty"`
 }
 
 // ObjectPart is a part that an object was uploaded in.

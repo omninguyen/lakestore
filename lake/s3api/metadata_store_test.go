@@ -97,6 +97,31 @@ func (s *memoryStore) DeleteObject(_ context.Context, bucket, key string, check 
 	return nil
 }
 
+func (s *memoryStore) ListObjects(_ context.Context, bucket string, query ListQuery) ([]*ListedObject, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.buckets[bucket] == nil {
+		return nil, ErrNoSuchBucket
+	}
+	var list []*ListedObject
+	last := query.After
+	for _, key := range slices.Sorted(maps.Keys(s.buckets[bucket])) {
+		if len(list) == query.Limit || !strings.HasPrefix(key, query.Prefix) {
+			continue
+		}
+		object := s.buckets[bucket][key]
+		listed := &ListedObject{key, false, object.Size, object.ETag, object.LastModified, object.Checksum}
+		if prefix, ok := query.CommonPrefix(key); ok {
+			listed = &ListedObject{Key: prefix, CommonPrefix: true}
+		}
+		if listed.Key > last {
+			list = append(list, listed)
+			last = listed.Key
+		}
+	}
+	return list, nil
+}
+
 func (s *memoryStore) CreateUpload(_ context.Context, bucket, key, uploadID string, upload *UploadMetadata) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
