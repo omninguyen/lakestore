@@ -23,6 +23,8 @@ const (
 	opDeleteObjects           operation = "DeleteObjects"
 	opGetObject               operation = "GetObject"
 	opHeadObject              operation = "HeadObject"
+	opListObjects             operation = "ListObjects"
+	opListObjectsV2           operation = "ListObjectsV2"
 	opListParts               operation = "ListParts"
 	opPutObject               operation = "PutObject"
 	opUploadPart              operation = "UploadPart"
@@ -60,6 +62,39 @@ var readObjectOtherQueries = []string{
 	"tagging",
 	"torrent",
 	"versionId",
+}
+
+// readBucketOtherQueries are the query parameters that make a GET on a bucket
+// something other than listing its objects, as in readObjectOtherQueries.
+var readBucketOtherQueries = []string{
+	"abac",
+	"accelerate",
+	"acl",
+	"analytics",
+	"cors",
+	"encryption",
+	"intelligent-tiering",
+	"inventory",
+	"lifecycle",
+	"location",
+	"logging",
+	"metadataConfiguration",
+	"metadataTable",
+	"metrics",
+	"notification",
+	"object-lock",
+	"ownershipControls",
+	"policy",
+	"policyStatus",
+	"publicAccessBlock",
+	"replication",
+	"requestPayment",
+	"session",
+	"tagging",
+	"uploads",
+	"versioning",
+	"versions",
+	"website",
 }
 
 // commonQueries are the query parameters that any request can have.
@@ -124,6 +159,14 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 	bucket.Methods(http.MethodHead).Path(objectPath).Name(string(opHeadObject)).
 		Handler(s3a.handle(opHeadObject, s3a.HeadObjectHandler))
 	for _, path := range []string{"", "/"} {
+		for _, name := range readBucketOtherQueries {
+			bucket.Methods(http.MethodGet).Path(path).Queries(name, "").Handler(notImplemented)
+		}
+		bucket.Methods(http.MethodGet).Path(path).Queries("list-type", "2").
+			Handler(s3a.handle(opListObjectsV2, s3a.ListObjectsV2Handler))
+		bucket.Methods(http.MethodGet).Path(path).Queries("list-type", "").Handler(notImplemented)
+		bucket.Methods(http.MethodGet).Path(path).
+			Handler(s3a.handle(opListObjects, s3a.ListObjectsHandler))
 		bucket.Methods(http.MethodPut).Path(path).MatcherFunc(exactQueries()).
 			Handler(s3a.handle(opCreateBucket, s3a.CreateBucketHandler))
 		bucket.Methods(http.MethodPost).Path(path).MatcherFunc(exactQueries("delete")).
