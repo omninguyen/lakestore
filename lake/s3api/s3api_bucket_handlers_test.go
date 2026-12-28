@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
@@ -19,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 )
 
 func createBucket(t *testing.T, s3a *S3ApiServer, uri, body string, headers ...string) *httptest.ResponseRecorder {
@@ -164,6 +166,74 @@ func TestReadBucket(t *testing.T) {
 	}
 }
 
+func TestDeleteBucket(t *testing.T) {
+	g := newTestGateway(t)
+	volume := g.seaweed.addVolume(t, "7", nil)
+	for _, name := range []string{"plain", "slash", "uploads", "kept"} {
+		if err := g.store.CreateBucket(t.Context(), name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	created, err := g.signedClient(t).CreateMultipartUpload(t.Context(), &s3.CreateMultipartUploadInput{Bucket: aws.String("uploads"), Key: aws.String("k")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Config.Handler = g.s3a.newRouter()
+	resp, body := g.put(t, "/uploads/k?partNumber=1&uploadId="+*created.UploadId, "data")
+	checkPut(t, "part", resp, body, "")
+
+	for _, tt := range []struct {
+		uri, code string // empty if the bucket must be deleted
+		headers   []string
+	}{
+		{"/plain", "", nil},
+		{"/plain", "NoSuchBucket", nil},
+		{"/slash/?x-id=DeleteBucket", "", nil},
+		{"/uploads", "", nil},
+		{"/bkt", "BucketNotEmpty", nil},
+		{"/kept?force", "NotImplemented", nil},
+		{"/kept?tagging", "NotImplemented", nil},
+		{"/kept", "NotImplemented", []string{"x-amz-expected-bucket-owner", "1"}},
+	} {
+		resp, body := g.do(t, "DELETE", tt.uri, tt.headers...)
+		if tt.code == "" {
+			if resp.StatusCode != http.StatusNoContent || body != "" {
+				t.Errorf("DELETE %s: status %d, %s", tt.uri, resp.StatusCode, body)
+			}
+		} else if !strings.Contains(body, "<Code>"+tt.code+"<") {
+			t.Errorf("DELETE %s: status %d, %s; want %s", tt.uri, resp.StatusCode, body, tt.code)
+		}
+	}
+	for uri, want := range map[string]int{"/plain": 404, "/slash": 404, "/uploads": 404, "/bkt": 200, "/bkt/key": 200, "/kept": 200} {
+		if resp, _ := g.do(t, "HEAD", uri); resp.StatusCode != want {
+			t.Errorf("HEAD %s: status %d, want %d", uri, resp.StatusCode, want)
+		}
+	}
+	if left := g.filesLeft(t, volume); left != 0 {
+		t.Errorf("%d files are left", left)
+	}
+}
+
+// The data of an object is written before its metadata.
+func TestDeleteBucketDuringPut(t *testing.T) {
+	g := newTestGateway(t)
+	volume := g.seaweed.addVolume(t, "7", nil)
+	if err := g.store.CreateBucket(t.Context(), "gone"); err != nil {
+		t.Fatal(err)
+	}
+	g.replaceStore(t, func(put func() error) error {
+		if err := g.store.DeleteBucket(context.Background(), "gone"); err != nil {
+			t.Error(err)
+		}
+		return put()
+	})
+	resp, body := g.put(t, "/gone/k", "data")
+	checkPut(t, "PutObject", resp, body, "NoSuchBucket")
+	if left := g.filesLeft(t, volume); left != 0 {
+		t.Errorf("%d files are left", left)
+	}
+}
+
 func TestListBuckets(t *testing.T) {
 	store := newMemoryStore()
 	s3a := &S3ApiServer{log: slog.New(slog.DiscardHandler), region: "hcm", metadata: store}
@@ -258,6 +328,13 @@ func TestBucketsSDK(t *testing.T) {
 	var missing *types.NotFound
 	if _, err := client.HeadBucket(t.Context(), &s3.HeadBucketInput{Bucket: aws.String("other")}); !errors.As(err, &missing) {
 		t.Errorf("HeadBucket of a missing bucket: %v", err)
+	}
+	var failed smithy.APIError
+	if _, err := client.DeleteBucket(t.Context(), &s3.DeleteBucketInput{Bucket: aws.String("bkt")}); !errors.As(err, &failed) || failed.ErrorCode() != "BucketNotEmpty" {
+		t.Errorf("DeleteBucket with objects: %v", err)
+	}
+	if _, err := client.DeleteBucket(t.Context(), &s3.DeleteBucketInput{Bucket: aws.String("one")}); err != nil || g.store.buckets["one"] != nil {
+		t.Errorf("DeleteBucket: %v", err)
 	}
 	if out, err := client.GetBucketLocation(t.Context(), &s3.GetBucketLocationInput{Bucket: aws.String("bkt")}); err != nil || out.LocationConstraint != "" {
 		t.Errorf("GetBucketLocation: %v, %v", out, err)
