@@ -52,22 +52,11 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *s3Request) er
 	if err := checkPutHeaders(r.Header); err != nil {
 		return err
 	}
-	body, size, err := r.objectBody(w)
+	data, err := r.uploadedData(w, defaultChecksum)
 	if err != nil {
 		return err
 	}
-	if size > maxPutSize {
-		return errEntityTooLarge
-	}
-	object := &ObjectMetadata{Size: size}
-	if object.Headers, object.UserMetadata, err = requestMetadata(r.Header); err != nil {
-		return err
-	}
-	contentMD5, err := requestMD5(r.Header)
-	if err != nil {
-		return err
-	}
-	checksum, err := newChecksumVerifier(r.Header)
+	headers, userMetadata, err := requestMetadata(r.Header)
 	if err != nil {
 		return err
 	}
@@ -89,44 +78,100 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *s3Request) er
 		}
 	}
 
+	stored, err := s3a.storeData(r, data)
+	if err != nil {
+		return err
+	}
+	err = s3a.metadata.PutObject(r.Context(), r.Bucket, r.Key, &ObjectMetadata{
+		Size:         stored.Size,
+		ETag:         stored.ETag,
+		LastModified: stored.LastModified,
+		Headers:      headers,
+		UserMetadata: userMetadata,
+		Checksum:     stored.Checksum,
+		Chunks:       stored.Chunks,
+	}, check)
+	if err != nil {
+		s3a.discardRefused(r, stored.Chunks, err)
+		return err
+	}
+	w.Header().Set("ETag", `"`+stored.ETag+`"`)
+	setChecksum(w.Header(), stored.Checksum)
+	w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+// uploadedData is the data in a request, and what the client says about it.
+type uploadedData struct {
+	io.Reader
+	size     int64
+	md5      []byte // nil if the client did not send it
+	checksum *checksumVerifier
+}
+
+// uploadedData returns the data in the request body. If the client sent no
+// checksum, one with the given algorithm is computed.
+func (r *s3Request) uploadedData(w http.ResponseWriter, algorithm string) (*uploadedData, error) {
+	body, size, err := r.objectBody(w)
+	if err != nil {
+		return nil, err
+	}
+	if size > maxPutSize {
+		return nil, errEntityTooLarge
+	}
+	sum, err := requestMD5(r.Header)
+	if err != nil {
+		return nil, err
+	}
+	checksum, err := newChecksumVerifier(r.Header, algorithm)
+	if err != nil {
+		return nil, err
+	}
+	return &uploadedData{body, size, sum, checksum}, nil
+}
+
+// storeData stores the data of a request on the volume servers and verifies it.
+// If that fails, nothing is stored.
+func (s3a *S3ApiServer) storeData(r *s3Request, data *uploadedData) (*PartMetadata, error) {
 	md5Sum := md5.New()
-	object.Chunks, err = s3a.volumes.upload(r.Context(), io.TeeReader(body, io.MultiWriter(md5Sum, checksum)), object.Size)
+	chunks, err := s3a.volumes.upload(r.Context(), io.TeeReader(data, io.MultiWriter(md5Sum, data.checksum)), data.size)
 	if err == nil {
 		// Only at its end does the body tell whether it is right.
-		if _, err = io.ReadFull(body, make([]byte, 1)); err == io.EOF {
+		if _, err = io.ReadFull(data, make([]byte, 1)); err == io.EOF {
 			err = nil
 		} else if err == nil {
 			err = errIncompleteBody
 		}
 	}
-	if err == nil && contentMD5 != nil && string(contentMD5) != string(md5Sum.Sum(nil)) {
+	if err == nil && data.md5 != nil && string(data.md5) != string(md5Sum.Sum(nil)) {
 		err = errBadDigest
 	}
+	var checksum *Checksum
 	if err == nil {
-		object.Checksum, err = checksum.verify(r.Trailer)
+		checksum, err = data.checksum.verify(r.Trailer)
 	}
 	if err != nil {
-		s3a.discardChunks(r, object.Chunks)
-		return err
+		s3a.discardChunks(r, chunks)
+		return nil, err
 	}
-
-	object.ETag = hex.EncodeToString(md5Sum.Sum(nil))
-	object.LastModified = time.Now().UTC()
-	if err := s3a.metadata.PutObject(r.Context(), r.Bucket, r.Key, object, check); err != nil {
-		// After any other error, the object may have been written, and
-		// needs its data.
-		if refused := new(s3Error); errors.As(err, &refused) {
-			s3a.discardChunks(r, object.Chunks)
-		}
-		return err
-	}
-	w.Header().Set("ETag", `"`+object.ETag+`"`)
-	setChecksum(w.Header(), object.Checksum)
-	w.WriteHeader(http.StatusOK)
-	return nil
+	return &PartMetadata{
+		Size:         data.size,
+		ETag:         hex.EncodeToString(md5Sum.Sum(nil)),
+		LastModified: time.Now().UTC(),
+		Checksum:     checksum,
+		Chunks:       chunks,
+	}, nil
 }
 
-// discardChunks deletes the data of an object that is not stored after all.
+// discardRefused deletes data whose metadata could not be written. After an
+// error that is not from S3, the metadata may be there and needs the data.
+func (s3a *S3ApiServer) discardRefused(r *s3Request, chunks []Chunk, err error) {
+	if refused := new(s3Error); errors.As(err, &refused) {
+		s3a.discardChunks(r, chunks)
+	}
+}
+
+// discardChunks deletes data that nothing refers to.
 func (s3a *S3ApiServer) discardChunks(r *s3Request, chunks []Chunk) {
 	if err := s3a.volumes.discard(r.Context(), chunks); err != nil {
 		s3a.log.Warn("unused data is left behind", "request_id", r.ID, "error", err)

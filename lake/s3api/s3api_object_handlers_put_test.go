@@ -29,7 +29,12 @@ import (
 // put uploads data. The headers are pairs of a name and a value.
 func (g *testGateway) put(t *testing.T, uri, data string, headers ...string) (*http.Response, string) {
 	t.Helper()
-	req, err := http.NewRequest("PUT", g.URL+uri, strings.NewReader(data))
+	return g.send(t, "PUT", uri, data, headers...)
+}
+
+func (g *testGateway) send(t *testing.T, method, uri, data string, headers ...string) (*http.Response, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, g.URL+uri, strings.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -35,7 +35,7 @@ type testGateway struct {
 
 func newTestGateway(t *testing.T) *testGateway {
 	t.Helper()
-	g := &testGateway{store: memoryStore{}, seaweed: newFakeSeaweed(t)}
+	g := &testGateway{store: newMemoryStore(), seaweed: newFakeSeaweed(t)}
 	server := g.seaweed.addServer(t, map[string]string{"1,a": testData[:8], "2,b": testData[8:16], "3,c": testData[16:]})
 	for _, volume := range []string{"1", "2", "3"} {
 		g.seaweed.move(volume, server)

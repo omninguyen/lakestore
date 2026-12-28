@@ -4,10 +4,12 @@ package leveldb
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/syndtr/goleveldb/leveldb/filter"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	"github.com/syndtr/goleveldb/leveldb/storage"
+	"github.com/syndtr/goleveldb/leveldb/util"
 
 	"github.com/omninguyen/lakestore/lake/s3api"
 )
@@ -42,6 +45,7 @@ type store struct {
 	storage storage.Storage
 	db      *leveldb.DB
 	mu      sync.RWMutex // writes that depend on what they read exclude all others
+	parts   sync.Mutex   // except those of parts, which only exclude each other
 }
 
 // LevelDB does not wait for the disk by default.
@@ -89,6 +93,15 @@ func objectKey(bucket, key string) []byte {
 	return []byte("object/" + bucket + "/" + key)
 }
 
+// uploadKey sorts by key and then by upload ID, which has only hex digits.
+func uploadKey(bucket, key, uploadID string) []byte {
+	return []byte("upload/" + bucket + "/" + strings.ReplaceAll(key, "\x00", "\x00\xff") + "\x00" + uploadID)
+}
+
+func partKey(uploadID string, number int) []byte {
+	return fmt.Appendf(nil, "part/%s/%05d", uploadID, number)
+}
+
 func (s *store) CreateBucket(_ context.Context, bucket string) error {
 	value, err := json.Marshal(s3api.BucketMetadata{Created: time.Now().UTC()})
 	if err != nil {
@@ -134,21 +147,113 @@ func (s *store) PutObject(ctx context.Context, bucket, key string, object *s3api
 }
 
 func (s *store) GetObject(_ context.Context, bucket, key string) (*s3api.ObjectMetadata, error) {
-	value, err := s.db.Get(objectKey(bucket, key), nil)
-	if errors.Is(err, leveldb.ErrNotFound) {
-		if err := s.checkBucket(bucket); err != nil {
+	object, err := get[s3api.ObjectMetadata](s, objectKey(bucket, key))
+	if err == nil && object == nil {
+		err = cmp.Or(s.checkBucket(bucket), error(s3api.ErrNoSuchKey))
+	}
+	return object, err
+}
+
+func (s *store) CreateUpload(_ context.Context, bucket, key, uploadID string, upload *s3api.UploadMetadata) error {
+	if err := s.checkBucket(bucket); err != nil {
+		return err
+	}
+	value, err := json.Marshal(upload)
+	if err != nil {
+		return err
+	}
+	return s.db.Put(uploadKey(bucket, key, uploadID), value, durable)
+}
+
+func (s *store) GetUpload(_ context.Context, bucket, key, uploadID string) (*s3api.UploadMetadata, error) {
+	upload, err := get[s3api.UploadMetadata](s, uploadKey(bucket, key, uploadID))
+	if err == nil && upload == nil {
+		err = cmp.Or(s.checkBucket(bucket), error(s3api.ErrNoSuchUpload))
+	}
+	return upload, err
+}
+
+func (s *store) PutPart(ctx context.Context, bucket, key, uploadID string, part *s3api.PartMetadata) (*s3api.PartMetadata, error) {
+	value, err := json.Marshal(part)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.parts.Lock()
+	defer s.parts.Unlock()
+	if _, err := s.GetUpload(ctx, bucket, key, uploadID); err != nil {
+		return nil, err
+	}
+	replaced, err := get[s3api.PartMetadata](s, partKey(uploadID, part.Number))
+	if err != nil {
+		return nil, err
+	}
+	if err := s.db.Put(partKey(uploadID, part.Number), value, durable); err != nil {
+		return nil, err
+	}
+	return replaced, nil
+}
+
+func (s *store) AbortUpload(ctx context.Context, bucket, key, uploadID string) ([]*s3api.PartMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.GetUpload(ctx, bucket, key, uploadID); err != nil {
+		return nil, err
+	}
+	parts, err := s.listParts(uploadID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.db.Write(endUpload(bucket, key, uploadID, parts), durable); err != nil {
+		return nil, err
+	}
+	return parts, nil
+}
+
+// listParts returns the parts of an upload in the order of their numbers.
+func (s *store) listParts(uploadID string) ([]*s3api.PartMetadata, error) {
+	var parts []*s3api.PartMetadata
+	iter := s.db.NewIterator(util.BytesPrefix([]byte("part/"+uploadID+"/")), nil)
+	defer iter.Release()
+	for iter.Next() {
+		part, err := decode[s3api.PartMetadata](iter.Key(), iter.Value())
+		if err != nil {
 			return nil, err
 		}
-		return nil, s3api.ErrNoSuchKey
+		parts = append(parts, part)
+	}
+	return parts, iter.Error()
+}
+
+// endUpload returns a batch that removes an upload and its parts.
+func endUpload(bucket, key, uploadID string, parts []*s3api.PartMetadata) *leveldb.Batch {
+	batch := new(leveldb.Batch)
+	batch.Delete(uploadKey(bucket, key, uploadID))
+	for _, part := range parts {
+		batch.Delete(partKey(uploadID, part.Number))
+	}
+	return batch
+}
+
+// get returns the record with this key, or nil if there is none.
+func get[T any](s *store, key []byte) (*T, error) {
+	value, err := s.db.Get(key, nil)
+	if errors.Is(err, leveldb.ErrNotFound) {
+		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	object := new(s3api.ObjectMetadata)
-	if err := json.Unmarshal(value, object); err != nil {
-		return nil, fmt.Errorf("metadata of %s/%s: %w", bucket, key, err)
+	return decode[T](key, value)
+}
+
+func decode[T any](key, value []byte) (*T, error) {
+	record := new(T)
+	if err := json.Unmarshal(value, record); err != nil {
+		return nil, fmt.Errorf("record %q: %w", key, err)
 	}
-	return object, nil
+	return record, nil
 }
 
 func (s *store) checkBucket(bucket string) error {
