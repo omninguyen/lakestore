@@ -14,8 +14,9 @@ import (
 type operation string
 
 const (
-	opGetObject  operation = "GetObject"
-	opHeadObject operation = "HeadObject"
+	opCreateBucket operation = "CreateBucket"
+	opGetObject    operation = "GetObject"
+	opHeadObject   operation = "HeadObject"
 )
 
 // s3Request is an HTTP request together with what the router found out about
@@ -52,6 +53,22 @@ var readObjectOtherQueries = []string{
 	"versionId",
 }
 
+// storesResource matches a PUT that creates a bucket or an object, and not one
+// for a different operation (PutBucketPolicy, UploadPart, ...). Unlike in reads,
+// a parameter that is not known counts: ignoring it could replace an object
+// with a document about it, or a setting that a presigned URL has in its query.
+func storesResource(r *http.Request, _ *mux.RouteMatch) bool {
+	for name := range r.URL.Query() {
+		switch name {
+		case "x-id", "X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date", "X-Amz-Expires",
+			"X-Amz-Security-Token", "X-Amz-Signature", "X-Amz-SignedHeaders":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // objectPath matches any object key, including one with line breaks.
 const objectPath = "/{object:(?s).+}"
 
@@ -76,6 +93,10 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 		Handler(s3a.handle(opGetObject, s3a.GetObjectHandler))
 	bucket.Methods(http.MethodHead).Path(objectPath).Name(string(opHeadObject)).
 		Handler(s3a.handle(opHeadObject, s3a.HeadObjectHandler))
+	for _, path := range []string{"", "/"} {
+		bucket.Methods(http.MethodPut).Path(path).MatcherFunc(storesResource).
+			Handler(s3a.handle(opCreateBucket, s3a.CreateBucketHandler))
+	}
 	return router
 }
 
@@ -100,8 +121,8 @@ var (
 	ipAddressFormat  = regexp.MustCompile(`^[0-9]+(\.[0-9]+){3}$`)
 )
 
-// validBucketName checks the format of a general purpose bucket name. The
-// prefixes and suffixes that AWS reserves only matter when creating a bucket.
+// validBucketName checks the format of a general purpose bucket name. See
+// reservedBucketName for the names that only cannot be created.
 //
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html
 func validBucketName(name string) bool {

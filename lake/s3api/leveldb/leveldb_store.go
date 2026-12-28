@@ -41,7 +41,7 @@ func init() {
 type store struct {
 	storage storage.Storage
 	db      *leveldb.DB
-	mu      sync.Mutex // for writes that depend on what they read
+	mu      sync.RWMutex // writes that depend on what they read exclude all others
 }
 
 // LevelDB does not wait for the disk by default.
@@ -98,20 +98,37 @@ func (s *store) CreateBucket(_ context.Context, bucket string) error {
 	// all later writes.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	exists, err := s.db.Has(bucketKey(bucket), nil)
-	if err != nil || exists {
+	switch err := s.checkBucket(bucket); err {
+	case nil:
+		return s3api.ErrBucketAlreadyOwnedByYou
+	case s3api.ErrNoSuchBucket:
+	default:
 		return err
 	}
 	return s.db.Put(bucketKey(bucket), value, durable)
 }
 
-func (s *store) PutObject(_ context.Context, bucket, key string, object *s3api.ObjectMetadata) error {
+func (s *store) PutObject(ctx context.Context, bucket, key string, object *s3api.ObjectMetadata, check func(current *s3api.ObjectMetadata) error) error {
 	if err := s.checkBucket(bucket); err != nil {
 		return err
 	}
 	value, err := json.Marshal(object)
 	if err != nil {
 		return err
+	}
+	if check == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+	} else {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		current, err := s.GetObject(ctx, bucket, key)
+		if err != nil && err != s3api.ErrNoSuchKey {
+			return err
+		}
+		if err := check(current); err != nil {
+			return err
+		}
 	}
 	return s.db.Put(objectKey(bucket, key), value, durable)
 }

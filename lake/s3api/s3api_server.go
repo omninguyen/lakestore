@@ -62,7 +62,7 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 		return err
 	}
 	defer store.Close()
-	s3a := &S3ApiServer{log: log, iam: iam, metadata: store, volumes: newVolumeClient(opts.Master)}
+	s3a := &S3ApiServer{log: log, iam: iam, region: opts.Region, metadata: store, volumes: newVolumeClient(opts.Master)}
 	return serve(ctx, log, ln, s3a.newRouter())
 }
 
@@ -100,6 +100,7 @@ func serve(ctx context.Context, log *slog.Logger, ln net.Listener, handler http.
 type S3ApiServer struct {
 	log      *slog.Logger
 	iam      *IdentityAccessManagement // nil turns authentication off
+	region   string
 	metadata MetadataStore
 	volumes  *volumeClient
 }

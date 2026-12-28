@@ -54,7 +54,7 @@ func newTestGateway(t *testing.T) *testGateway {
 		},
 		"empty": {ETag: "d41d8cd98f00b204e9800998ecf8427e", LastModified: testModified},
 	} {
-		if err := g.store.PutObject(t.Context(), "bkt", key, object); err != nil {
+		if err := g.store.PutObject(t.Context(), "bkt", key, object, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -15,15 +15,21 @@ import (
 type memoryStore map[string]map[string]*ObjectMetadata
 
 func (s memoryStore) CreateBucket(_ context.Context, bucket string) error {
-	if s[bucket] == nil {
-		s[bucket] = make(map[string]*ObjectMetadata)
+	if s[bucket] != nil {
+		return ErrBucketAlreadyOwnedByYou
 	}
+	s[bucket] = make(map[string]*ObjectMetadata)
 	return nil
 }
 
-func (s memoryStore) PutObject(_ context.Context, bucket, key string, object *ObjectMetadata) error {
+func (s memoryStore) PutObject(_ context.Context, bucket, key string, object *ObjectMetadata, check func(*ObjectMetadata) error) error {
 	if s[bucket] == nil {
 		return ErrNoSuchBucket
+	}
+	if check != nil {
+		if err := check(s[bucket][key]); err != nil {
+			return err
+		}
 	}
 	s[bucket][key] = object
 	return nil
@@ -111,16 +117,16 @@ func TestOpenedStoreRejectsInvalidMetadata(t *testing.T) {
 		t.Errorf("CreateBucket(a/b): %v", err)
 	}
 	object := &ObjectMetadata{Size: 3, Chunks: []Chunk{{"1,a", 2}, {"2,b", 1}}}
-	if err := s.PutObject(ctx, "bkt", strings.Repeat("k", maxKeyLength+1), object); !errors.Is(err, errKeyTooLong) {
+	if err := s.PutObject(ctx, "bkt", strings.Repeat("k", maxKeyLength+1), object, nil); !errors.Is(err, errKeyTooLong) {
 		t.Errorf("PutObject with a long key: %v", err)
 	}
-	if err := s.PutObject(ctx, "bkt", "short", &ObjectMetadata{Size: 3, Chunks: object.Chunks[:1]}); err == nil {
+	if err := s.PutObject(ctx, "bkt", "short", &ObjectMetadata{Size: 3, Chunks: object.Chunks[:1]}, nil); err == nil {
 		t.Error("PutObject accepted an object with missing data")
 	}
 	if _, err := s.GetObject(ctx, "bkt", "short"); !errors.Is(err, ErrNoSuchKey) {
 		t.Errorf("GetObject after a rejected PutObject: %v", err)
 	}
-	if err := s.PutObject(ctx, "bkt", "k", object); err != nil {
+	if err := s.PutObject(ctx, "bkt", "k", object, nil); err != nil {
 		t.Errorf("PutObject: %v", err)
 	}
 }
