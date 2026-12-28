@@ -145,6 +145,15 @@ func (s *store) CreateBucket(_ context.Context, bucket string) error {
 }
 
 func (s *store) PutObject(_ context.Context, bucket, key string, object *s3api.ObjectMetadata, check func(current *s3api.ObjectMetadata) error) error {
+	return s.writeObject(bucket, key, object, check)
+}
+
+func (s *store) DeleteObject(_ context.Context, bucket, key string, check func(current *s3api.ObjectMetadata) error) error {
+	return s.writeObject(bucket, key, nil, check)
+}
+
+// writeObject replaces the object with this key, or removes it if object is nil.
+func (s *store) writeObject(bucket, key string, object *s3api.ObjectMetadata, check func(current *s3api.ObjectMetadata) error) error {
 	if err := s.checkBucket(bucket); err != nil {
 		return err
 	}
@@ -170,15 +179,21 @@ func (s *store) currentObject(bucket, key string) (*s3api.ObjectMetadata, error)
 	return get[s3api.ObjectMetadata](s, objectKey(bucket, key))
 }
 
-// replaceObject adds an object to a batch, and the chunks of the current one,
-// if there is any, as garbage.
+// replaceObject adds to a batch what makes object the one with this key. The
+// chunks of the current one become garbage. Either can be nil for no object.
 func replaceObject(batch *leveldb.Batch, bucket, key string, current, object *s3api.ObjectMetadata) error {
 	if current != nil {
 		if err := putGarbage(batch, s3api.NewGarbage(current.Chunks)); err != nil {
 			return err
 		}
 	}
-	return put(batch, objectKey(bucket, key), object)
+	if object != nil {
+		return put(batch, objectKey(bucket, key), object)
+	}
+	if current != nil {
+		batch.Delete(objectKey(bucket, key))
+	}
+	return nil
 }
 
 func (s *store) GetObject(_ context.Context, bucket, key string) (*s3api.ObjectMetadata, error) {

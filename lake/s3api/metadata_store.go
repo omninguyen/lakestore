@@ -39,6 +39,9 @@ type MetadataStore interface {
 	// GetObject returns ErrNoSuchBucket or ErrNoSuchKey if there is no such
 	// object.
 	GetObject(ctx context.Context, bucket, key string) (*ObjectMetadata, error)
+	// DeleteObject removes an object. It is not an error if there is none. The
+	// rest, including check, is as for PutObject.
+	DeleteObject(ctx context.Context, bucket, key string, check func(current *ObjectMetadata) error) error
 
 	// CreateUpload adds a multipart upload. The ID differs from that of any
 	// other upload. It returns ErrNoSuchBucket if there is no such bucket.
