@@ -109,6 +109,22 @@ func (s *memoryStore) PutPart(_ context.Context, bucket, key, uploadID string, p
 	return replaced, nil
 }
 
+func (s *memoryStore) CompleteUpload(_ context.Context, bucket, key, uploadID string, complete func([]*PartMetadata, *ObjectMetadata) (*ObjectMetadata, error)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	upload, err := s.upload(bucket, key, uploadID)
+	if err != nil {
+		return err
+	}
+	object, err := complete(upload.list(), s.buckets[bucket][key])
+	if err != nil {
+		return err
+	}
+	delete(s.uploads, [3]string{bucket, key, uploadID})
+	s.buckets[bucket][key] = object
+	return nil
+}
+
 func (s *memoryStore) AbortUpload(_ context.Context, bucket, key, uploadID string) ([]*PartMetadata, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -221,5 +237,13 @@ func TestOpenedStoreRejectsInvalidMetadata(t *testing.T) {
 	}
 	if _, err := s.PutPart(ctx, "bkt", "k", id, &PartMetadata{Number: 1, Size: 3, Chunks: object.Chunks}); err != nil {
 		t.Errorf("PutPart: %v", err)
+	}
+	for size, ok := range map[int64]bool{2: false, 3: true} {
+		err := s.CompleteUpload(ctx, "bkt", "k", id, func([]*PartMetadata, *ObjectMetadata) (*ObjectMetadata, error) {
+			return &ObjectMetadata{Size: size, Chunks: object.Chunks}, nil
+		})
+		if (err == nil) != ok {
+			t.Errorf("CompleteUpload with size %d: %v", size, err)
+		}
 	}
 }

@@ -13,13 +13,30 @@ import (
 	"strings"
 )
 
-// Checksum is a checksum of all the data of an object.
+// Checksum is a checksum of an object, or of a part.
 type Checksum struct {
 	Algorithm string `json:"algorithm"` // such as CRC32
 	Value     string `json:"value"`     // in base64
 }
 
 const defaultChecksum = "CRC64NVME"
+
+const crc64NVMEPolynomial = 0x9a6c9329ac4bc9b5
+
+// Types of checksums. The other type is only for objects uploaded in parts.
+const (
+	fullObjectChecksum = "FULL_OBJECT" // of all the data
+	compositeChecksum  = "COMPOSITE"   // of the checksums of the parts
+)
+
+// kind returns the type of the checksum. Composite ones end with the number of
+// parts.
+func (c *Checksum) kind() string {
+	if strings.Contains(c.Value, "-") {
+		return compositeChecksum
+	}
+	return fullObjectChecksum
+}
 
 // checksumAlgorithms has the algorithms of S3, except for the XXHash ones.
 //
@@ -36,7 +53,7 @@ var checksumAlgorithms = map[string]func() hash.Hash{
 
 var (
 	castagnoli     = crc32.MakeTable(crc32.Castagnoli)
-	crc64NVMETable = crc64.MakeTable(0x9a6c9329ac4bc9b5)
+	crc64NVMETable = crc64.MakeTable(crc64NVMEPolynomial)
 )
 
 var errMultipleChecksums = invalidRequest("Expecting a single x-amz-checksum- header. Multiple checksum Types are not allowed.")
@@ -53,15 +70,10 @@ type checksumVerifier struct {
 // upload. S3 also stores a checksum if there is none; its algorithm is given.
 func newChecksumVerifier(h http.Header, algorithm string) (*checksumVerifier, error) {
 	v := &checksumVerifier{algorithm: algorithm}
-	for name := range h {
-		algorithm, ok := strings.CutPrefix(name, "X-Amz-Checksum-")
-		if !ok || algorithm == "Algorithm" { // MinIO clients only name the algorithm
-			continue
-		}
-		if v.want != "" {
-			return nil, errMultipleChecksums
-		}
-		v.algorithm, v.want = strings.ToUpper(algorithm), h.Get(name)
+	if sent, err := headerChecksum(h); err != nil {
+		return nil, err
+	} else if sent != nil {
+		v.algorithm, v.want = sent.Algorithm, sent.Value
 		if err := v.checkValue(); err != nil {
 			return nil, err
 		}
@@ -86,6 +98,23 @@ func newChecksumVerifier(h http.Header, algorithm string) (*checksumVerifier, er
 	}
 	v.Hash = checksumAlgorithms[v.algorithm]()
 	return v, nil
+}
+
+// headerChecksum returns the checksum in the headers of a request, or nil if
+// there is none. It can be anything.
+func headerChecksum(h http.Header) (*Checksum, error) {
+	var sent *Checksum
+	for name := range h {
+		algorithm, ok := strings.CutPrefix(name, "X-Amz-Checksum-")
+		if !ok || algorithm == "Algorithm" || algorithm == "Type" { // not checksums, but about them
+			continue
+		}
+		if sent != nil {
+			return nil, errMultipleChecksums
+		}
+		sent = &Checksum{Algorithm: strings.ToUpper(algorithm), Value: h.Get(name)}
+	}
+	return sent, nil
 }
 
 // checkValue checks the format of the checksum from the client.
@@ -124,6 +153,6 @@ func (v *checksumVerifier) badDigest() error {
 func setChecksum(h http.Header, checksum *Checksum) {
 	if checksum != nil {
 		h.Set("x-amz-checksum-"+strings.ToLower(checksum.Algorithm), checksum.Value)
-		h.Set("x-amz-checksum-type", "FULL_OBJECT")
+		h.Set("x-amz-checksum-type", checksum.kind())
 	}
 }

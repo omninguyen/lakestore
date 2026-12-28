@@ -15,13 +15,14 @@ import (
 type operation string
 
 const (
-	opAbortMultipartUpload  operation = "AbortMultipartUpload"
-	opCreateBucket          operation = "CreateBucket"
-	opCreateMultipartUpload operation = "CreateMultipartUpload"
-	opGetObject             operation = "GetObject"
-	opHeadObject            operation = "HeadObject"
-	opPutObject             operation = "PutObject"
-	opUploadPart            operation = "UploadPart"
+	opAbortMultipartUpload    operation = "AbortMultipartUpload"
+	opCompleteMultipartUpload operation = "CompleteMultipartUpload"
+	opCreateBucket            operation = "CreateBucket"
+	opCreateMultipartUpload   operation = "CreateMultipartUpload"
+	opGetObject               operation = "GetObject"
+	opHeadObject              operation = "HeadObject"
+	opPutObject               operation = "PutObject"
+	opUploadPart              operation = "UploadPart"
 )
 
 // s3Request is an HTTP request together with what the router found out about
@@ -131,6 +132,7 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 		{http.MethodPut, nil, opPutObject, s3a.PutObjectHandler},
 		{http.MethodPost, []string{"uploads"}, opCreateMultipartUpload, s3a.CreateMultipartUploadHandler},
 		{http.MethodPut, []string{"partNumber", "uploadId"}, opUploadPart, s3a.UploadPartHandler},
+		{http.MethodPost, []string{"uploadId"}, opCompleteMultipartUpload, s3a.CompleteMultipartUploadHandler},
 		{http.MethodDelete, []string{"uploadId"}, opAbortMultipartUpload, s3a.AbortMultipartUploadHandler},
 	} {
 		bucket.Methods(route.method).Path(objectPath).MatcherFunc(exactQueries(route.queries...)).
