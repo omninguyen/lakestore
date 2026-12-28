@@ -23,7 +23,6 @@ import (
 const (
 	testAccessKey = "AKIAIOSFODNN7EXAMPLE"
 	testSecretKey = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-	emptyHash     = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 )
 
 func testIAM(t *testing.T) *IdentityAccessManagement {
@@ -43,7 +42,7 @@ func TestAuthenticateAWSExamples(t *testing.T) {
 	header := httptest.NewRequest("GET", "/test.txt", nil)
 	header.Host = "examplebucket.s3.amazonaws.com"
 	header.Header.Set("Range", "bytes=0-9")
-	header.Header.Set("x-amz-content-sha256", emptyHash)
+	header.Header.Set("x-amz-content-sha256", emptySHA256)
 	header.Header.Set("x-amz-date", "20130524T000000Z")
 	header.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+scope+",SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
 
@@ -51,7 +50,7 @@ func TestAuthenticateAWSExamples(t *testing.T) {
 	presigned.Host = "examplebucket.s3.amazonaws.com"
 
 	for name, r := range map[string]*http.Request{"header": header, "presigned": presigned} {
-		if id, err := testIAM(t).authenticate(r, now); err != nil || id.Name != "alice" {
+		if id, _, err := testIAM(t).authenticate(r, now); err != nil || id.Name != "alice" {
 			t.Errorf("%s: identity %v, error %v", name, id, err)
 		}
 	}
@@ -147,10 +146,10 @@ func TestAuthenticateRejects(t *testing.T) {
 	// Both return a request that is valid at now, signed at the given time.
 	signHeader := func(at time.Time) *http.Request {
 		r := httptest.NewRequest("GET", "/bkt/k?response-content-type=a", nil)
-		r.Header.Set("X-Amz-Content-Sha256", emptyHash)
+		r.Header.Set("X-Amz-Content-Sha256", emptySHA256)
 		r.Header.Set("X-Amz-Rdma-Token", "good")
 		r.Header["X-Amz-Meta-Note"] = []string{"  a   b ", "c"} // signed as "a b,c"
-		if err := signer.SignHTTP(t.Context(), creds, r, emptyHash, "s3", "us-east-1", at); err != nil {
+		if err := signer.SignHTTP(t.Context(), creds, r, emptySHA256, "s3", "us-east-1", at); err != nil {
 			t.Fatal(err)
 		}
 		return r
@@ -256,7 +255,7 @@ func TestAuthenticateRejects(t *testing.T) {
 	}
 	iam := testIAM(t)
 	for _, tt := range tests {
-		id, err := iam.authenticate(tt.r, now)
+		id, _, err := iam.authenticate(tt.r, now)
 		if tt.want == "" {
 			if err != nil || id == nil || id.Name != "alice" {
 				t.Errorf("%s: identity %v, error %v", tt.name, id, err)
@@ -276,15 +275,15 @@ func TestAuthenticateDateHeader(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	r := httptest.NewRequest("GET", "/bkt/k", nil)
 	r.Header.Set("Date", now.Format(http.TimeFormat))
-	r.Header.Set("X-Amz-Content-Sha256", emptyHash)
+	r.Header.Set("X-Amz-Content-Sha256", emptySHA256)
 	sig := &signatureV4{
 		scope:         credentialScope{"20260102", "us-east-1", "s3", "aws4_request"},
 		time:          now,
 		signedHeaders: []string{"date", "host", "x-amz-content-sha256"},
-		payloadHash:   emptyHash,
+		payloadHash:   emptySHA256,
 	}
 	r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+testAccessKey+"/"+sig.scope.String()+", SignedHeaders=date;host;x-amz-content-sha256, Signature="+sig.compute(r, testSecretKey))
-	if id, err := iam.authenticate(r, now); err != nil || id.Name != "alice" {
+	if id, _, err := iam.authenticate(r, now); err != nil || id.Name != "alice" {
 		t.Errorf("identity %v, error %v", id, err)
 	}
 }

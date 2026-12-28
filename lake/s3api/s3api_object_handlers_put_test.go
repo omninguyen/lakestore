@@ -116,7 +116,7 @@ func TestPutObjectMetadata(t *testing.T) {
 	}
 	args := []string{
 		"X-Amz-Meta-City", "=?UTF-8?B?SHXhur8=?=", "x-amz-meta-raw", "Huế", "x-amz-meta-list", "a", "x-amz-meta-list", "b", "x-amz-meta-odd", "=?x",
-		"x-amz-acl", "bucket-owner-full-control", "x-amz-storage-class", "STANDARD", "x-amz-request-payer", "requester",
+		"x-amz-acl", "bucket-owner-full-control", "x-amz-storage-class", "STANDARD", "x-amz-request-payer", "requester", "x-amz-checksum-algorithm", "CRC32C",
 	}
 	for name, value := range headers {
 		args = append(args, name, value)
@@ -217,8 +217,16 @@ func TestPutObjectRefused(t *testing.T) {
 		{"XXHash", false, "NotImplemented", []string{"x-amz-checksum-xxhash64", "AAAAAAAAAAA="}},
 		{"algorithm alone", false, "InvalidRequest", []string{"x-amz-sdk-checksum-algorithm", "CRC32"}},
 		{"other algorithm", false, "BadDigest", []string{"x-amz-sdk-checksum-algorithm", "SHA1", "x-amz-checksum-crc32", crc32}},
-		{"streaming", false, "NotImplemented", []string{"x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"}},
-		{"trailer", false, "NotImplemented", []string{"x-amz-trailer", "x-amz-checksum-crc32"}},
+		{"Signature Version 4A", false, "NotImplemented", []string{"x-amz-content-sha256", "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD"}},
+		{"unexpected trailer", false, "InvalidRequest", []string{"x-amz-trailer", "x-amz-checksum-crc32"}},
+		{"missing trailer", false, "InvalidRequest", []string{"x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"}},
+		{"other trailer", false, "NotImplemented", []string{"x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER", "x-amz-decoded-content-length", "4", "x-amz-trailer", "crc32"}},
+		{"XXHash trailer", false, "NotImplemented", []string{"x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER", "x-amz-decoded-content-length", "4", "x-amz-trailer", "x-amz-checksum-xxhash3"}},
+		{"trailer and checksum", false, "InvalidRequest", []string{"x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER", "x-amz-decoded-content-length", "4", "x-amz-trailer", "x-amz-checksum-crc32", "x-amz-checksum-crc32", crc32}},
+		{"no decoded length", false, "MissingContentLength", []string{"x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"}},
+		{"invalid decoded length", false, "MissingContentLength", []string{"x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", "x-amz-decoded-content-length", "-1"}},
+		{"too large when decoded", false, "EntityTooLarge", []string{"x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", "x-amz-decoded-content-length", "5368709121"}},
+		{"not chunked", false, "IncompleteBody", []string{"x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", "x-amz-decoded-content-length", "4"}},
 		{"aws-chunked", false, "NotImplemented", []string{"Content-Encoding", "gzip, AWS-chunked"}},
 
 		{"public", false, "AccessControlListNotSupported", []string{"x-amz-acl", "public-read"}},
