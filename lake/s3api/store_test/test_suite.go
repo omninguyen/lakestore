@@ -22,6 +22,7 @@ func NewObject(etag string) *s3api.ObjectMetadata {
 		LastModified: time.Date(2026, 1, 2, 3, 4, 5, 678, time.UTC),
 		Headers:      map[string]string{"Content-Type": "text/plain"},
 		UserMetadata: map[string]string{"owner": "ảnh"},
+		Checksum:     &s3api.Checksum{Algorithm: "CRC32", Value: "AAAAAA=="},
 		Chunks:       []s3api.Chunk{{FileID: "3,01637037d6", Size: 8}, {FileID: "4,01637037d7", Size: 4}},
 	}
 }

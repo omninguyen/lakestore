@@ -262,3 +262,7 @@ func TestRunNeedsAuthenticationOutsideLoopback(t *testing.T) {
 		}
 	}
 }
+
+func newTestLog(t *testing.T) *slog.Logger {
+	return slog.New(slog.NewTextHandler(t.Output(), nil))
+}

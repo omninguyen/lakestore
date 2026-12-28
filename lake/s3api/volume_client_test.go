@@ -1,7 +1,11 @@
 package s3api
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +23,8 @@ type fakeSeaweed struct {
 	mu        sync.Mutex
 	locations map[string][]string // by volume
 	lookups   int
+	assigns   int
+	writable  []string // volumes that new files go to, in turn
 }
 
 func newFakeSeaweed(t *testing.T) *fakeSeaweed {
@@ -26,6 +32,17 @@ func newFakeSeaweed(t *testing.T) *fakeSeaweed {
 	f.master = serveHTTP(t, func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if r.URL.Path == "/dir/assign" {
+			if len(f.writable) == 0 {
+				w.WriteHeader(http.StatusNotAcceptable)
+				io.WriteString(w, `{"error": "No writable volumes"}`)
+				return
+			}
+			volume := f.writable[f.assigns%len(f.writable)]
+			f.assigns++
+			json.NewEncoder(w).Encode(map[string]any{"fid": fmt.Sprintf("%s,%d", volume, f.assigns), "url": "volume.internal:8080", "publicUrl": f.locations[volume][0]})
+			return
+		}
 		f.lookups++
 		servers, ok := f.locations[r.FormValue("volumeId")]
 		if r.URL.Path != "/dir/lookup" || !ok {
@@ -60,6 +77,90 @@ func (f *fakeSeaweed) addServer(t *testing.T, files map[string]string) string {
 		}
 		http.ServeContent(w, r, "", time.Time{}, strings.NewReader(data))
 	})
+}
+
+const testChunkSize = 64 << 10
+
+func newTestVolumeClient(master string) *volumeClient {
+	c := newVolumeClient(master)
+	c.chunkSize = testChunkSize
+	return c
+}
+
+// fakeVolume is a volume server that files can be written to.
+type fakeVolume struct {
+	addr string
+	// fail returns a status other than 0 to answer an upload with.
+	fail func(upload int) int
+	// delay is the time between the arrival of data and its storage.
+	delay time.Duration
+
+	mu       sync.Mutex
+	files    map[string]string
+	uploads  int
+	parallel int // uploads at the moment
+	most     int // most uploads at the same time
+}
+
+// addVolume starts a volume server that is the only one with the volume, and
+// has new files written to it.
+func (f *fakeSeaweed) addVolume(t *testing.T, volume string, fail func(upload int) int) *fakeVolume {
+	v := &fakeVolume{files: map[string]string{}, fail: fail, delay: 2 * time.Millisecond}
+	v.addr = serveHTTP(t, v.serve)
+	f.move(volume, v.addr)
+	f.writable = append(f.writable, volume)
+	return v
+}
+
+func (v *fakeVolume) serve(w http.ResponseWriter, r *http.Request) {
+	fid := r.URL.Path[1:]
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	switch r.Method {
+	case http.MethodGet:
+		data, ok := v.files[fid]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		http.ServeContent(w, r, "", time.Time{}, strings.NewReader(data))
+	case http.MethodDelete:
+		if _, ok := v.files[fid]; !ok {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		delete(v.files, fid)
+	case http.MethodPut:
+		upload := v.uploads
+		v.uploads++
+		v.parallel++
+		v.most = max(v.most, v.parallel)
+		v.mu.Unlock()
+		data, err := io.ReadAll(r.Body)
+		time.Sleep(v.delay)
+		v.mu.Lock()
+		v.parallel--
+		sum := crc32.Checksum(data, castagnoli)
+		if err != nil || r.Header.Get("Content-Type") != "application/octet-stream" || r.FormValue("fsync") != "true" ||
+			r.Header.Get("X-Seaweed-Content-Crc32c") != base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, sum)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		v.files[fid] = string(data) // even if it reports a failure
+		status := http.StatusCreated
+		if v.fail != nil {
+			if s := v.fail(upload); s != 0 {
+				status = s
+			}
+		}
+		w.WriteHeader(status)
+	}
+}
+
+// stored returns the number of files.
+func (v *fakeVolume) stored() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return len(v.files)
 }
 
 func serveHTTP(t *testing.T, h http.HandlerFunc) string {

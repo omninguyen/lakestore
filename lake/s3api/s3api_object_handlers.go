@@ -92,6 +92,9 @@ func (s3a *S3ApiServer) readObject(w http.ResponseWriter, r *s3Request) error {
 	}
 
 	setObjectHeaders(w.Header(), r, object)
+	if !partial && strings.EqualFold(r.Header.Get("X-Amz-Checksum-Mode"), "ENABLED") {
+		setChecksum(w.Header(), object.Checksum)
+	}
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	if partial {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+length-1, object.Size))
