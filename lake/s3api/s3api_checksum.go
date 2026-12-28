@@ -50,9 +50,9 @@ type checksumVerifier struct {
 }
 
 // newChecksumVerifier returns a verifier for the checksum in the headers of an
-// upload. S3 also stores a checksum if there is none.
-func newChecksumVerifier(h http.Header) (*checksumVerifier, error) {
-	v := &checksumVerifier{algorithm: defaultChecksum}
+// upload. S3 also stores a checksum if there is none; its algorithm is given.
+func newChecksumVerifier(h http.Header, algorithm string) (*checksumVerifier, error) {
+	v := &checksumVerifier{algorithm: algorithm}
 	for name := range h {
 		algorithm, ok := strings.CutPrefix(name, "X-Amz-Checksum-")
 		if !ok || algorithm == "Algorithm" { // MinIO clients only name the algorithm

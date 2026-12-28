@@ -4,55 +4,134 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
 // memoryStore is a store for the tests of this package. They cannot use those
 // for real databases, whose packages import this one.
-type memoryStore map[string]map[string]*ObjectMetadata
+type memoryStore struct {
+	mu      sync.Mutex
+	buckets map[string]map[string]*ObjectMetadata
+	uploads map[[3]string]*memoryUpload // by bucket, key and ID
+}
 
-func (s memoryStore) CreateBucket(_ context.Context, bucket string) error {
-	if s[bucket] != nil {
+type memoryUpload struct {
+	metadata *UploadMetadata
+	parts    map[int]*PartMetadata
+}
+
+func newMemoryStore() *memoryStore {
+	return &memoryStore{buckets: map[string]map[string]*ObjectMetadata{}, uploads: map[[3]string]*memoryUpload{}}
+}
+
+func (s *memoryStore) CreateBucket(_ context.Context, bucket string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.buckets[bucket] != nil {
 		return ErrBucketAlreadyOwnedByYou
 	}
-	s[bucket] = make(map[string]*ObjectMetadata)
+	s.buckets[bucket] = make(map[string]*ObjectMetadata)
 	return nil
 }
 
-func (s memoryStore) PutObject(_ context.Context, bucket, key string, object *ObjectMetadata, check func(*ObjectMetadata) error) error {
-	if s[bucket] == nil {
+func (s *memoryStore) PutObject(_ context.Context, bucket, key string, object *ObjectMetadata, check func(*ObjectMetadata) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.buckets[bucket] == nil {
 		return ErrNoSuchBucket
 	}
 	if check != nil {
-		if err := check(s[bucket][key]); err != nil {
+		if err := check(s.buckets[bucket][key]); err != nil {
 			return err
 		}
 	}
-	s[bucket][key] = object
+	s.buckets[bucket][key] = object
 	return nil
 }
 
-func (s memoryStore) GetObject(_ context.Context, bucket, key string) (*ObjectMetadata, error) {
-	if s[bucket] == nil {
+func (s *memoryStore) GetObject(_ context.Context, bucket, key string) (*ObjectMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.buckets[bucket] == nil {
 		return nil, ErrNoSuchBucket
 	}
-	if object, ok := s[bucket][key]; ok {
+	if object, ok := s.buckets[bucket][key]; ok {
 		return object, nil
 	}
 	return nil, ErrNoSuchKey
 }
 
-func (memoryStore) Close() error { return nil }
+func (s *memoryStore) CreateUpload(_ context.Context, bucket, key, uploadID string, upload *UploadMetadata) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.buckets[bucket] == nil {
+		return ErrNoSuchBucket
+	}
+	s.uploads[[3]string{bucket, key, uploadID}] = &memoryUpload{upload, map[int]*PartMetadata{}}
+	return nil
+}
+
+func (s *memoryStore) upload(bucket, key, uploadID string) (*memoryUpload, error) {
+	if s.buckets[bucket] == nil {
+		return nil, ErrNoSuchBucket
+	}
+	if upload := s.uploads[[3]string{bucket, key, uploadID}]; upload != nil {
+		return upload, nil
+	}
+	return nil, ErrNoSuchUpload
+}
+
+func (s *memoryStore) GetUpload(_ context.Context, bucket, key, uploadID string) (*UploadMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	upload, err := s.upload(bucket, key, uploadID)
+	if err != nil {
+		return nil, err
+	}
+	return upload.metadata, nil
+}
+
+func (s *memoryStore) PutPart(_ context.Context, bucket, key, uploadID string, part *PartMetadata) (*PartMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	upload, err := s.upload(bucket, key, uploadID)
+	if err != nil {
+		return nil, err
+	}
+	replaced := upload.parts[part.Number]
+	upload.parts[part.Number] = part
+	return replaced, nil
+}
+
+func (s *memoryStore) AbortUpload(_ context.Context, bucket, key, uploadID string) ([]*PartMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	upload, err := s.upload(bucket, key, uploadID)
+	if err != nil {
+		return nil, err
+	}
+	delete(s.uploads, [3]string{bucket, key, uploadID})
+	return upload.list(), nil
+}
+
+func (u *memoryUpload) list() []*PartMetadata {
+	return slices.SortedFunc(maps.Values(u.parts), func(a, b *PartMetadata) int { return a.Number - b.Number })
+}
+
+func (*memoryStore) Close() error { return nil }
 
 func init() {
 	RegisterMetadataStore("memory", func(config json.RawMessage) (MetadataStore, error) {
 		if string(config) == `"broken"` {
 			return nil, errors.New("disk on fire")
 		}
-		return memoryStore{}, nil
+		return newMemoryStore(), nil
 	})
 }
 
@@ -128,5 +207,19 @@ func TestOpenedStoreRejectsInvalidMetadata(t *testing.T) {
 	}
 	if err := s.PutObject(ctx, "bkt", "k", object, nil); err != nil {
 		t.Errorf("PutObject: %v", err)
+	}
+
+	id := newUploadID(testModified)
+	if err := s.CreateUpload(ctx, "bkt", "../k", id, &UploadMetadata{}); !errors.Is(err, errInvalidURI) {
+		t.Errorf("CreateUpload with a key outside the bucket: %v", err)
+	}
+	if err := s.CreateUpload(ctx, "bkt", "k", id, &UploadMetadata{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutPart(ctx, "bkt", "k", id, &PartMetadata{Number: 1, Size: 3, Chunks: object.Chunks[:1]}); err == nil {
+		t.Error("PutPart accepted a part with missing data")
+	}
+	if _, err := s.PutPart(ctx, "bkt", "k", id, &PartMetadata{Number: 1, Size: 3, Chunks: object.Chunks}); err != nil {
+		t.Errorf("PutPart: %v", err)
 	}
 }

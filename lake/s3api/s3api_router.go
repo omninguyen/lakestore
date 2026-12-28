@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -14,10 +15,13 @@ import (
 type operation string
 
 const (
-	opCreateBucket operation = "CreateBucket"
-	opGetObject    operation = "GetObject"
-	opHeadObject   operation = "HeadObject"
-	opPutObject    operation = "PutObject"
+	opAbortMultipartUpload  operation = "AbortMultipartUpload"
+	opCreateBucket          operation = "CreateBucket"
+	opCreateMultipartUpload operation = "CreateMultipartUpload"
+	opGetObject             operation = "GetObject"
+	opHeadObject            operation = "HeadObject"
+	opPutObject             operation = "PutObject"
+	opUploadPart            operation = "UploadPart"
 )
 
 // s3Request is an HTTP request together with what the router found out about
@@ -56,20 +60,38 @@ var readObjectOtherQueries = []string{
 	"versionId",
 }
 
-// storesResource matches a PUT that creates a bucket or an object, and not one
-// for a different operation (PutBucketPolicy, UploadPart, ...). Unlike in reads,
-// a parameter that is not known counts: ignoring it could replace an object
-// with a document about it, or a setting that a presigned URL has in its query.
-func storesResource(r *http.Request, _ *mux.RouteMatch) bool {
-	for name := range r.URL.Query() {
-		switch name {
-		case "x-id", "X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date", "X-Amz-Expires",
-			"X-Amz-Security-Token", "X-Amz-Signature", "X-Amz-SignedHeaders":
-		default:
-			return false
+// commonQueries are the query parameters that any request can have.
+var commonQueries = []string{
+	"x-id",
+	"X-Amz-Algorithm",
+	"X-Amz-Credential",
+	"X-Amz-Date",
+	"X-Amz-Expires",
+	"X-Amz-Security-Token",
+	"X-Amz-Signature",
+	"X-Amz-SignedHeaders",
+}
+
+// exactQueries matches a write with all these query parameters, and no others
+// that make it a different operation (PutBucketPolicy, PutObjectAcl, ...).
+// Unlike in reads, a parameter that is not known counts: ignoring it could
+// replace an object with a document about it, or a setting that a presigned URL
+// has in its query.
+func exactQueries(names ...string) mux.MatcherFunc {
+	return func(r *http.Request, _ *mux.RouteMatch) bool {
+		query := r.URL.Query()
+		for _, name := range names {
+			if !query.Has(name) {
+				return false
+			}
 		}
+		for name := range query {
+			if !slices.Contains(names, name) && !slices.Contains(commonQueries, name) {
+				return false
+			}
+		}
+		return true
 	}
-	return true
 }
 
 // objectPath matches any object key, including one with line breaks.
@@ -97,11 +119,23 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 	bucket.Methods(http.MethodHead).Path(objectPath).Name(string(opHeadObject)).
 		Handler(s3a.handle(opHeadObject, s3a.HeadObjectHandler))
 	for _, path := range []string{"", "/"} {
-		bucket.Methods(http.MethodPut).Path(path).MatcherFunc(storesResource).
+		bucket.Methods(http.MethodPut).Path(path).MatcherFunc(exactQueries()).
 			Handler(s3a.handle(opCreateBucket, s3a.CreateBucketHandler))
 	}
-	bucket.Methods(http.MethodPut).Path(objectPath).MatcherFunc(storesResource).
-		Handler(s3a.handle(opPutObject, s3a.PutObjectHandler))
+	for _, route := range []struct {
+		method  string
+		queries []string
+		op      operation
+		handler handlerFunc
+	}{
+		{http.MethodPut, nil, opPutObject, s3a.PutObjectHandler},
+		{http.MethodPost, []string{"uploads"}, opCreateMultipartUpload, s3a.CreateMultipartUploadHandler},
+		{http.MethodPut, []string{"partNumber", "uploadId"}, opUploadPart, s3a.UploadPartHandler},
+		{http.MethodDelete, []string{"uploadId"}, opAbortMultipartUpload, s3a.AbortMultipartUploadHandler},
+	} {
+		bucket.Methods(route.method).Path(objectPath).MatcherFunc(exactQueries(route.queries...)).
+			Handler(s3a.handle(route.op, route.handler))
+	}
 	return router
 }
 

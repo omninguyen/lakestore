@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -250,6 +251,28 @@ func TestReadFromMovedVolume(t *testing.T) {
 	}
 	if got := c.locations["1"]; !reflect.DeepEqual(got, []string{old}) {
 		t.Errorf("cached locations: %v", got)
+	}
+}
+
+func TestDiscard(t *testing.T) {
+	f := newFakeSeaweed(t)
+	volume := f.addVolume(t, "7", nil)
+	c := newTestVolumeClient(f.master)
+	chunks, err := c.upload(t.Context(), strings.NewReader(randomData(40*testChunkSize)), 40*testChunkSize)
+	if err != nil || volume.stored() != 40 {
+		t.Fatalf("upload: %v, %d files", err, volume.stored())
+	}
+	// Those that cannot be deleted must not keep the others from it.
+	f.move("8", closedServer())
+	lost := []Chunk{{"8,a", 1}, {"9,a", 1}, {"8,b", 1}}
+	if err := c.discard(t.Context(), slices.Concat(lost, chunks)); err == nil || !strings.Contains(err.Error(), "and 2 more") || volume.stored() != 0 {
+		t.Errorf("discard: %v, %d files are left", err, volume.stored())
+	}
+	if err := c.discard(t.Context(), lost[:1]); err == nil || !strings.Contains(err.Error(), "8,a") {
+		t.Errorf("discard of one chunk: %v", err)
+	}
+	if err := c.discard(t.Context(), chunks); err != nil {
+		t.Errorf("discard of what is gone already: %v", err)
 	}
 }
 

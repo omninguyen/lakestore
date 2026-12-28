@@ -209,7 +209,9 @@ const (
 	parallelUploads  = 4 // for one object, each with a chunk in memory
 	uploadAttempts   = 3
 	uploadTimeout    = time.Minute // for one attempt
-	discardTimeout   = 10 * time.Second
+	parallelDiscards = 16
+	discardTimeout   = 30 * time.Second // for all chunks of an upload
+	removeTimeout    = 10 * time.Second // for one of them
 )
 
 // retryDelay is the wait before the second attempt. It doubles after that.
@@ -302,7 +304,7 @@ func (c *volumeClient) store(ctx context.Context, data []byte) (string, error) {
 			continue // nothing was sent
 		}
 		// The server may have stored the data all the same.
-		if err := c.remove(ctx, server, fid); err != nil {
+		if err := c.remove(context.WithoutCancel(ctx), server, fid); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -352,9 +354,9 @@ func (c *volumeClient) put(ctx context.Context, server, fid string, data []byte,
 	return c.send(req)
 }
 
-// remove deletes a file. It does so even if ctx is done.
+// remove deletes a file.
 func (c *volumeClient) remove(ctx context.Context, server, fid string) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardTimeout)
+	ctx, cancel := context.WithTimeout(ctx, removeTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://"+server+"/"+fid, nil)
 	if err == nil {
@@ -383,23 +385,41 @@ func (c *volumeClient) send(req *http.Request) error {
 func (c *volumeClient) discard(ctx context.Context, chunks []Chunk) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardTimeout)
 	defer cancel()
-	var errs []error
+	var mu sync.Mutex
+	var firstErr error
+	failed := 0
+	slots := make(chan struct{}, parallelDiscards)
+	var wg sync.WaitGroup
 	for _, chunk := range chunks {
-		volume, _, _ := strings.Cut(chunk.FileID, ",")
-		c.mu.Lock()
-		servers := c.locations[volume]
-		c.mu.Unlock()
-		if servers == nil {
-			var err error
-			if servers, err = c.lookup(ctx, volume); err != nil {
-				errs = append(errs, fmt.Errorf("delete %s: %w", chunk.FileID, err))
-				continue
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if err := c.discardChunk(ctx, chunk); err != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				failed++
+				firstErr = cmp.Or(firstErr, err)
 			}
-		}
-		// The server deletes the other replicas too.
-		if err := c.remove(ctx, servers[0], chunk.FileID); err != nil {
-			errs = append(errs, err)
+		})
+	}
+	wg.Wait()
+	if failed > 1 {
+		return fmt.Errorf("%w (and %d more)", firstErr, failed-1)
+	}
+	return firstErr
+}
+
+func (c *volumeClient) discardChunk(ctx context.Context, chunk Chunk) error {
+	volume, _, _ := strings.Cut(chunk.FileID, ",")
+	c.mu.Lock()
+	servers := c.locations[volume]
+	c.mu.Unlock()
+	if servers == nil {
+		var err error
+		if servers, err = c.lookup(ctx, volume); err != nil {
+			return fmt.Errorf("delete %s: %w", chunk.FileID, err)
 		}
 	}
-	return errors.Join(errs...)
+	// The server deletes the other replicas too.
+	return c.remove(ctx, servers[0], chunk.FileID)
 }
