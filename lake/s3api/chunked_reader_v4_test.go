@@ -215,8 +215,8 @@ func TestPutObjectUnsignedChunks(t *testing.T) {
 			t.Errorf("%s: got %q, %v", tt.name, got, resp.Header)
 		}
 	}
-	if stored := volume.stored(); stored != 4 {
-		t.Errorf("%d files are stored, want 4", stored)
+	if left := g.filesLeft(t, volume); left != 1 {
+		t.Errorf("%d files are left, want that of the last object", left)
 	}
 }
 
@@ -270,7 +270,7 @@ func TestPutObjectSignedChunks(t *testing.T) {
 				body[len(body)-200]++ // near the end of the data
 				r.Body, code = io.NopCloser(bytes.NewReader(body)), "SignatureDoesNotMatch"
 			}
-			stored := volume.stored()
+			stored := g.filesLeft(t, volume)
 			resp, err := http.DefaultClient.Do(r)
 			if err != nil {
 				t.Fatal(err)
@@ -278,8 +278,8 @@ func TestPutObjectSignedChunks(t *testing.T) {
 			body, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			checkPut(t, fmt.Sprintf("chunks of %d, tampered: %v", length, tampered), resp, string(body), code)
-			if tampered && volume.stored() != stored {
-				t.Errorf("%d files are left", volume.stored()-stored)
+			if left := g.filesLeft(t, volume); tampered && left != stored {
+				t.Errorf("%d files are left", left-stored)
 			}
 			if object, err := g.store.GetObject(t.Context(), "bkt", "signed"); err != nil || object.ETag != md5Hex(data) {
 				t.Errorf("chunks of %d: %+v, %v", length, object, err)

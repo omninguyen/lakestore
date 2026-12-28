@@ -1,9 +1,11 @@
 package s3api
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -95,6 +98,8 @@ type fakeVolume struct {
 	fail func(upload int) int
 	// delay is the time between the arrival of data and its storage.
 	delay time.Duration
+	// refuse returns whether a file cannot be deleted.
+	refuse func(fid string) bool
 
 	mu       sync.Mutex
 	files    map[string]string
@@ -126,8 +131,13 @@ func (v *fakeVolume) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		http.ServeContent(w, r, "", time.Time{}, strings.NewReader(data))
 	case http.MethodDelete:
-		if _, ok := v.files[fid]; !ok {
+		if v.refuse != nil && v.refuse(fid) {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if _, ok := v.files[fid]; !ok || r.FormValue("fsync") != "true" {
 			w.WriteHeader(http.StatusNotFound)
+			return
 		}
 		delete(v.files, fid)
 	case http.MethodPut:
@@ -254,25 +264,70 @@ func TestReadFromMovedVolume(t *testing.T) {
 	}
 }
 
-func TestDiscard(t *testing.T) {
+func TestDeleteChunks(t *testing.T) {
 	f := newFakeSeaweed(t)
 	volume := f.addVolume(t, "7", nil)
 	c := newTestVolumeClient(f.master)
-	chunks, err := c.upload(t.Context(), strings.NewReader(randomData(40*testChunkSize)), 40*testChunkSize)
-	if err != nil || volume.stored() != 40 {
-		t.Fatalf("upload: %v, %d files", err, volume.stored())
+	chunks, unused, err := c.upload(t.Context(), strings.NewReader(randomData(40*testChunkSize)), 40*testChunkSize)
+	if err != nil || len(unused) != 0 || volume.stored() != 40 {
+		t.Fatalf("upload: %v, %d files and %d unused", err, volume.stored(), len(unused))
 	}
 	// Those that cannot be deleted must not keep the others from it.
+	volume.refuse = func(fid string) bool { return fid == chunks[1].FileID }
 	f.move("8", closedServer())
 	lost := []Chunk{{"8,a", 1}, {"9,a", 1}, {"8,b", 1}}
-	if err := c.discard(t.Context(), slices.Concat(lost, chunks)); err == nil || !strings.Contains(err.Error(), "and 2 more") || volume.stored() != 0 {
-		t.Errorf("discard: %v, %d files are left", err, volume.stored())
+	failed, err := c.delete(t.Context(), slices.Concat(lost, chunks))
+	if want := append(slices.Clone(lost), chunks[1]); !sameChunks(failed, want) || err == nil || volume.stored() != 1 {
+		t.Errorf("failed to delete %v, %v; %d files are left", failed, err, volume.stored())
 	}
-	if err := c.discard(t.Context(), lost[:1]); err == nil || !strings.Contains(err.Error(), "8,a") {
-		t.Errorf("discard of one chunk: %v", err)
+	volume.refuse = nil
+	if failed, err := c.delete(t.Context(), chunks); len(failed) != 0 || err != nil || volume.stored() != 0 {
+		t.Errorf("failed to delete what is mostly gone already: %v, %v", failed, err)
 	}
-	if err := c.discard(t.Context(), chunks); err != nil {
-		t.Errorf("discard of what is gone already: %v", err)
+	if failed, err := c.delete(t.Context(), nil); len(failed) != 0 || err != nil {
+		t.Errorf("failed to delete nothing: %v, %v", failed, err)
+	}
+}
+
+func sameChunks(a, b []Chunk) bool {
+	order := func(a, b Chunk) int { return strings.Compare(a.FileID, b.FileID) }
+	return slices.Equal(slices.SortedFunc(slices.Values(a), order), slices.SortedFunc(slices.Values(b), order))
+}
+
+// To a server that does not have the volume any more, all files are gone.
+func TestDeleteFromMovedVolume(t *testing.T) {
+	f := newFakeSeaweed(t)
+	old, volume := f.addVolume(t, "7", nil), f.addVolume(t, "7", nil)
+	volume.files["7,a"] = "data"
+	c := newTestVolumeClient(f.master)
+	c.locations["7"] = []string{old.addr}
+	if failed, err := c.delete(t.Context(), []Chunk{{"7,a", 4}}); len(failed) != 0 || err != nil || volume.stored() != 0 {
+		t.Errorf("failed to delete %v, %v; %d files are left", failed, err, volume.stored())
+	}
+}
+
+// A server that does not answer must not hold up the files on others.
+func TestDeleteTimeout(t *testing.T) {
+	setForTest(t, &deleteTimeout, 100*time.Millisecond)
+	f := newFakeSeaweed(t)
+	var requests atomic.Int32
+	f.move("6", serveHTTP(t, func(_ http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		<-r.Context().Done()
+	}))
+	volume := f.addVolume(t, "7", nil)
+	var chunks []Chunk
+	for i := range 200 {
+		chunks = append(chunks, Chunk{fmt.Sprintf("6,%d", i), 1})
+	}
+	volume.files["7,a"] = "data"
+	start := time.Now()
+	failed, err := newTestVolumeClient(f.master).delete(t.Context(), append(chunks, Chunk{"7,a", 4}))
+	if !sameChunks(failed, chunks) || !errors.Is(err, context.DeadlineExceeded) || volume.stored() != 0 {
+		t.Errorf("%d chunks failed, %v; %d files are left", len(failed), err, volume.stored())
+	}
+	if n := requests.Load(); n > parallelDeletes || time.Since(start) > 5*time.Second {
+		t.Errorf("%d requests in %v", n, time.Since(start))
 	}
 }
 

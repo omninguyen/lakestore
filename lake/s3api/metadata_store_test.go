@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // memoryStore is a store for the tests of this package. They cannot use those
@@ -19,6 +21,8 @@ type memoryStore struct {
 	mu      sync.Mutex
 	buckets map[string]map[string]*ObjectMetadata
 	uploads map[[3]string]*memoryUpload // by bucket, key and ID
+	garbage map[string]*Garbage         // by ID
+	added   int                         // to garbage, ever
 }
 
 type memoryUpload struct {
@@ -27,7 +31,7 @@ type memoryUpload struct {
 }
 
 func newMemoryStore() *memoryStore {
-	return &memoryStore{buckets: map[string]map[string]*ObjectMetadata{}, uploads: map[[3]string]*memoryUpload{}}
+	return &memoryStore{buckets: map[string]map[string]*ObjectMetadata{}, uploads: map[[3]string]*memoryUpload{}, garbage: map[string]*Garbage{}}
 }
 
 func (s *memoryStore) CreateBucket(_ context.Context, bucket string) error {
@@ -51,8 +55,15 @@ func (s *memoryStore) PutObject(_ context.Context, bucket, key string, object *O
 			return err
 		}
 	}
-	s.buckets[bucket][key] = object
+	s.replaceObject(bucket, key, object)
 	return nil
+}
+
+func (s *memoryStore) replaceObject(bucket, key string, object *ObjectMetadata) {
+	if current := s.buckets[bucket][key]; current != nil {
+		s.addGarbage(NewGarbage(current.Chunks))
+	}
+	s.buckets[bucket][key] = object
 }
 
 func (s *memoryStore) GetObject(_ context.Context, bucket, key string) (*ObjectMetadata, error) {
@@ -97,16 +108,18 @@ func (s *memoryStore) GetUpload(_ context.Context, bucket, key, uploadID string)
 	return upload.metadata, nil
 }
 
-func (s *memoryStore) PutPart(_ context.Context, bucket, key, uploadID string, part *PartMetadata) (*PartMetadata, error) {
+func (s *memoryStore) PutPart(_ context.Context, bucket, key, uploadID string, part *PartMetadata) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	upload, err := s.upload(bucket, key, uploadID)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	replaced := upload.parts[part.Number]
+	if replaced := upload.parts[part.Number]; replaced != nil {
+		s.addGarbage(NewGarbage(replaced.Chunks))
+	}
 	upload.parts[part.Number] = part
-	return replaced, nil
+	return nil
 }
 
 func (s *memoryStore) CompleteUpload(_ context.Context, bucket, key, uploadID string, complete func([]*PartMetadata, *ObjectMetadata) (*ObjectMetadata, error)) error {
@@ -120,20 +133,28 @@ func (s *memoryStore) CompleteUpload(_ context.Context, bucket, key, uploadID st
 	if err != nil {
 		return err
 	}
-	delete(s.uploads, [3]string{bucket, key, uploadID})
-	s.buckets[bucket][key] = object
+	_, unused := SplitParts(upload.list(), object)
+	s.endUpload(bucket, key, uploadID, unused)
+	s.replaceObject(bucket, key, object)
 	return nil
 }
 
-func (s *memoryStore) AbortUpload(_ context.Context, bucket, key, uploadID string) ([]*PartMetadata, error) {
+func (s *memoryStore) endUpload(bucket, key, uploadID string, unused []*PartMetadata) {
+	delete(s.uploads, [3]string{bucket, key, uploadID})
+	for _, part := range unused {
+		s.addGarbage(NewGarbage(part.Chunks))
+	}
+}
+
+func (s *memoryStore) AbortUpload(_ context.Context, bucket, key, uploadID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	upload, err := s.upload(bucket, key, uploadID)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	delete(s.uploads, [3]string{bucket, key, uploadID})
-	return upload.list(), nil
+	s.endUpload(bucket, key, uploadID, upload.list())
+	return nil
 }
 
 func (s *memoryStore) ListParts(_ context.Context, bucket, key, uploadID string, after, limit int) ([]*PartMetadata, error) {
@@ -149,6 +170,49 @@ func (s *memoryStore) ListParts(_ context.Context, bucket, key, uploadID string,
 
 func (u *memoryUpload) list() []*PartMetadata {
 	return slices.SortedFunc(maps.Values(u.parts), func(a, b *PartMetadata) int { return a.Number - b.Number })
+}
+
+func (s *memoryStore) AddGarbage(ctx context.Context, garbage *Garbage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.addGarbage(garbage)
+	return nil
+}
+
+func (s *memoryStore) addGarbage(garbage *Garbage) {
+	if len(garbage.Chunks) > 0 {
+		s.added++
+		id := fmt.Sprintf("%013d/%09d", garbage.Due.UnixMilli(), s.added)
+		s.garbage[id] = &Garbage{ID: id, Due: garbage.Due, Attempts: garbage.Attempts, Chunks: garbage.Chunks}
+	}
+}
+
+func (s *memoryStore) ListGarbage(_ context.Context, due time.Time, after string, limit int) ([]*Garbage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var list []*Garbage
+	for _, id := range slices.Sorted(maps.Keys(s.garbage)) {
+		if garbage := s.garbage[id]; id > after && !garbage.Due.After(due) && limit > 0 {
+			list = append(list, garbage)
+			limit -= len(garbage.Chunks)
+		}
+	}
+	return list, nil
+}
+
+func (s *memoryStore) UpdateGarbage(_ context.Context, garbage []*Garbage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, garbage := range garbage {
+		if s.garbage[garbage.ID] != nil {
+			delete(s.garbage, garbage.ID)
+			s.addGarbage(garbage)
+		}
+	}
+	return nil
 }
 
 func (*memoryStore) Close() error { return nil }
@@ -243,10 +307,10 @@ func TestOpenedStoreRejectsInvalidMetadata(t *testing.T) {
 	if err := s.CreateUpload(ctx, "bkt", "k", id, &UploadMetadata{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.PutPart(ctx, "bkt", "k", id, &PartMetadata{Number: 1, Size: 3, Chunks: object.Chunks[:1]}); err == nil {
+	if err := s.PutPart(ctx, "bkt", "k", id, &PartMetadata{Number: 1, Size: 3, Chunks: object.Chunks[:1]}); err == nil {
 		t.Error("PutPart accepted a part with missing data")
 	}
-	if _, err := s.PutPart(ctx, "bkt", "k", id, &PartMetadata{Number: 1, Size: 3, Chunks: object.Chunks}); err != nil {
+	if err := s.PutPart(ctx, "bkt", "k", id, &PartMetadata{Number: 1, Size: 3, Chunks: object.Chunks}); err != nil {
 		t.Errorf("PutPart: %v", err)
 	}
 	for size, ok := range map[int64]bool{2: false, 3: true} {

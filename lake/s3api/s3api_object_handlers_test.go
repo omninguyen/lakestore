@@ -29,8 +29,9 @@ var testModified = time.Date(2026, 1, 2, 3, 4, 5, 678, time.UTC)
 type testGateway struct {
 	*httptest.Server
 	log     bytes.Buffer // read it only after closing the server
-	store   MetadataStore
+	store   *memoryStore
 	seaweed *fakeSeaweed
+	s3a     *S3ApiServer
 }
 
 func newTestGateway(t *testing.T) *testGateway {
@@ -58,10 +59,18 @@ func newTestGateway(t *testing.T) *testGateway {
 			t.Fatal(err)
 		}
 	}
-	s3a := &S3ApiServer{log: slog.New(slog.NewTextHandler(&g.log, nil)), metadata: g.store, volumes: newTestVolumeClient(g.seaweed.master)}
-	g.Server = httptest.NewServer(s3a.newRouter())
+	g.s3a = &S3ApiServer{log: slog.New(slog.NewTextHandler(&g.log, nil)), metadata: g.store, volumes: newTestVolumeClient(g.seaweed.master)}
+	g.Server = httptest.NewServer(g.s3a.newRouter())
 	t.Cleanup(g.Close)
 	return g
+}
+
+// filesLeft returns the number of files on a volume once those that nothing
+// refers to are deleted.
+func (g *testGateway) filesLeft(t *testing.T, volume *fakeVolume) int {
+	t.Helper()
+	g.s3a.deleteGarbage(t.Context(), time.Now().Add(garbageDelay))
+	return volume.stored()
 }
 
 // do sends a request. Its headers are pairs of a name and a value.
