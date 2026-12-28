@@ -242,6 +242,8 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 	t.Run("ConcurrentParts", func(t *testing.T) { testConcurrentParts(t, s) })
 	t.Run("Garbage", func(t *testing.T) { testGarbage(t, s) })
 	t.Run("GarbageOfUpload", func(t *testing.T) { testGarbageOfUpload(t, s) })
+	t.Run("DeleteBucket", func(t *testing.T) { testDeleteBucket(t, s) })
+	t.Run("DeleteBucketDuringWrites", func(t *testing.T) { testDeleteBucketDuringWrites(t, s) })
 	t.Run("GarbageOfRaces", func(t *testing.T) { testGarbageOfRaces(t, s) })
 
 	t.Run("CreateExisting", func(t *testing.T) {
@@ -1065,6 +1067,201 @@ func testGarbageOfRaces(t *testing.T, s s3api.MetadataStore) {
 		t.Fatal(err)
 	}
 	checkGarbage(t, s, slices.DeleteFunc(written, func(etag string) bool { return etag == current.ETag })...)
+}
+
+func testDeleteBucket(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	checkGarbage(t, s)
+	addUpload := func(bucket, key string, id int, etags ...string) {
+		t.Helper()
+		if err := s.CreateUpload(ctx, bucket, key, uploadID(id), newUpload("")); err != nil {
+			t.Fatal(err)
+		}
+		for i, etag := range etags {
+			if err := s.PutPart(ctx, bucket, key, uploadID(id), newPart(i+1, etag)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for i, bucket := range []string{"gone", "gone-2", "gone0", "gon"} {
+		if err := s.CreateBucket(ctx, bucket); err != nil {
+			t.Fatal(err)
+		}
+		if bucket != "gone" { // the others must stay as they are
+			addUpload(bucket, "k", 700+i, "other")
+			if err := s.PutObject(ctx, bucket, "k", NewObject("other"), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := s.DeleteBucket(ctx, "other"); !errors.Is(err, s3api.ErrNoSuchBucket) {
+		t.Errorf("DeleteBucket of a missing bucket: %v", err)
+	}
+
+	addUpload("gone", "k", 710, "part1", "part2")
+	addUpload("gone", "\x00", 711)
+	written := []string{"object", "part1", "part2"}
+	for i := range 250 { // more than fit in a write
+		etag := fmt.Sprint("many", i)
+		written = append(written, etag)
+		addUpload("gone", fmt.Sprint("many/", i%20), 800+i, etag)
+	}
+	if err := s.PutObject(ctx, "gone", "\xf4\x8f\xbf\xbf", NewObject("object"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteBucket(ctx, "gone"); !errors.Is(err, s3api.ErrBucketNotEmpty) {
+		t.Errorf("DeleteBucket with an object: %v", err)
+	}
+	if uploads, err := s.ListUploads(ctx, "gone", s3api.ListQuery{Limit: 1000}, ""); err != nil || len(uploads) != 252 {
+		t.Errorf("%d uploads are left of a bucket that was not deleted, %v", len(uploads), err)
+	}
+	if err := s.DeleteObject(ctx, "gone", "\xf4\x8f\xbf\xbf", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteBucket(ctx, "gone"); err != nil {
+		t.Fatalf("DeleteBucket: %v", err)
+	}
+	checkGarbage(t, s, written...)
+
+	part := newPart(3, "late")
+	for name, err := range map[string]error{
+		"DeleteBucket": s.DeleteBucket(ctx, "gone"),
+		"PutObject":    s.PutObject(ctx, "gone", "k", NewObject("late"), nil),
+		"DeleteObject": s.DeleteObject(ctx, "gone", "k", nil),
+		"CreateUpload": s.CreateUpload(ctx, "gone", "k", uploadID(712), newUpload("")),
+		"PutPart":      s.PutPart(ctx, "gone", "k", uploadID(710), part),
+		"AbortUpload":  s.AbortUpload(ctx, "gone", "k", uploadID(710)),
+	} {
+		if !errors.Is(err, s3api.ErrNoSuchBucket) {
+			t.Errorf("%s in a deleted bucket: %v", name, err)
+		}
+	}
+	if buckets, err := s.ListBuckets(ctx, "gon", "", 10); err != nil || len(buckets) != 3 || buckets[1].Name != "gone-2" {
+		t.Errorf("the buckets left are %v, %v", buckets, err)
+	}
+
+	// A new bucket with this name has nothing of the old one.
+	if err := s.CreateBucket(ctx, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutPart(ctx, "gone", "k", uploadID(710), part); !errors.Is(err, s3api.ErrNoSuchUpload) {
+		t.Errorf("PutPart of an upload in the deleted bucket: %v", err)
+	}
+	if uploads, err := s.ListUploads(ctx, "gone", s3api.ListQuery{Limit: 10}, ""); err != nil || len(uploads) != 0 {
+		t.Errorf("uploads in a new bucket: %v, %v", uploads, err)
+	}
+	for i, bucket := range []string{"gone-2", "gone0", "gon"} {
+		if object, err := s.GetObject(ctx, bucket, "k"); err != nil || object.ETag != "other" {
+			t.Errorf("object in %s: %v, %v", bucket, object, err)
+		}
+		if parts, err := s.ListParts(ctx, bucket, "k", uploadID(701+i), 0, 9); err != nil || len(parts) != 1 {
+			t.Errorf("parts in %s: %v, %v", bucket, parts, err)
+		}
+	}
+	checkGarbage(t, s)
+}
+
+// testDeleteBucketDuringWrites checks that a bucket is only deleted if no object
+// was written, and that nothing which was written is lost.
+func testDeleteBucketDuringWrites(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	checkGarbage(t, s)
+	var written []string
+	var mu sync.Mutex
+	add := func(etag string) {
+		mu.Lock()
+		defer mu.Unlock()
+		written = append(written, etag)
+	}
+	for round := range 60 {
+		if err := s.CreateBucket(ctx, "contested"); err != nil {
+			t.Fatal(err)
+		}
+		id, etag := func(n int) string { return uploadID(10000 + 10*round + n) }, func(n int) string { return fmt.Sprintf("%d-%d", round, n) }
+		for n := range 3 {
+			if err := s.CreateUpload(ctx, "contested", "k", id(n), newUpload("")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.PutPart(ctx, "contested", "k", id(0), newPart(1, etag(0))); err != nil {
+			t.Fatal(err)
+		}
+		add(etag(0))
+
+		var objects atomic.Int32
+		var deleted atomic.Bool
+		check := func(name string, err error) (ok bool) {
+			if err != nil && !errors.Is(err, s3api.ErrNoSuchBucket) && !errors.Is(err, s3api.ErrNoSuchUpload) {
+				t.Errorf("%s: %v", name, err)
+			}
+			return err == nil
+		}
+		var wg sync.WaitGroup
+		if round%3 > 0 { // else only uploads
+			wg.Go(func() {
+				if check("PutObject", s.PutObject(ctx, "contested", "object", NewObject(etag(1)), nil)) {
+					objects.Add(1)
+					add(etag(1))
+				}
+			})
+		}
+		if round%3 > 1 {
+			wg.Go(func() {
+				err := s.CompleteUpload(ctx, "contested", "k", id(0), func(parts []*s3api.PartMetadata, _ *s3api.ObjectMetadata) (*s3api.ObjectMetadata, error) {
+					return NewObject(parts[0].ETag), nil
+				})
+				if check("CompleteUpload", err) {
+					objects.Add(1)
+				}
+			})
+		}
+		for n := range 2 {
+			wg.Go(func() {
+				if check("PutPart", s.PutPart(ctx, "contested", "k", id(1+n), newPart(1, etag(2+n)))) {
+					add(etag(2 + n))
+				}
+			})
+		}
+		wg.Go(func() {
+			if check("CreateUpload", s.CreateUpload(ctx, "contested", "late", id(4), newUpload(""))) &&
+				check("PutPart", s.PutPart(ctx, "contested", "late", id(4), newPart(1, etag(4)))) {
+				add(etag(4))
+			}
+		})
+		wg.Go(func() {
+			if err := s.DeleteBucket(ctx, "contested"); err == nil {
+				deleted.Store(true)
+			} else if !errors.Is(err, s3api.ErrBucketNotEmpty) {
+				t.Errorf("DeleteBucket: %v", err)
+			}
+		})
+		wg.Wait()
+
+		if deleted.Load() {
+			if objects.Load() != 0 {
+				t.Fatalf("round %d: the bucket was deleted after %d objects were written", round, objects.Load())
+			}
+			if err := s.CreateBucket(ctx, "contested"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		list, err := s.ListObjects(ctx, "contested", s3api.ListQuery{Limit: 10})
+		if err != nil || len(list) != int(objects.Load()) {
+			t.Errorf("round %d: objects are %v, %v; want %d", round, list, err, objects.Load())
+		}
+		if uploads, err := s.ListUploads(ctx, "contested", s3api.ListQuery{Limit: 10}, ""); err != nil || deleted.Load() && len(uploads) != 0 {
+			t.Errorf("round %d: uploads are %v, %v", round, uploads, err)
+		}
+		for _, object := range list {
+			if err := s.DeleteObject(ctx, "contested", object.Key, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.DeleteBucket(ctx, "contested"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkGarbage(t, s, written...)
 }
 
 func testCompleteUpload(t *testing.T, s s3api.MetadataStore) {

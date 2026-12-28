@@ -32,6 +32,12 @@ type MetadataStore interface {
 	// after the name after, in the order of their names, but no more than limit,
 	// which is not 0.
 	ListBuckets(ctx context.Context, prefix, after string, limit int) ([]*BucketMetadata, error)
+	// DeleteBucket removes a bucket and its uploads with all their parts. It
+	// returns ErrBucketNotEmpty if there are objects, and ErrNoSuchBucket if
+	// there is no such bucket. No write to the bucket may come in between.
+	//
+	// After any other error, uploads and the bucket may have been removed.
+	DeleteBucket(ctx context.Context, bucket string) error
 	// PutObject adds an object, or replaces the one with the same key. It
 	// returns ErrNoSuchBucket if there is no such bucket.
 	//

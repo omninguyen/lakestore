@@ -67,6 +67,25 @@ func (s *memoryStore) ListBuckets(_ context.Context, prefix, after string, limit
 	return list, nil
 }
 
+func (s *memoryStore) DeleteBucket(_ context.Context, bucket string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.buckets[bucket] == nil {
+		return ErrNoSuchBucket
+	}
+	if len(s.buckets[bucket]) > 0 {
+		return ErrBucketNotEmpty
+	}
+	for id, upload := range s.uploads {
+		if id[0] == bucket {
+			s.endUpload(bucket, id[1], id[2], upload.list())
+		}
+	}
+	delete(s.buckets, bucket)
+	delete(s.created, bucket)
+	return nil
+}
+
 func (s *memoryStore) PutObject(_ context.Context, bucket, key string, object *ObjectMetadata, check func(*ObjectMetadata) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
