@@ -51,7 +51,7 @@ func (s3a *S3ApiServer) readObject(w http.ResponseWriter, r *s3Request) error {
 			return errNotImplemented
 		}
 	}
-	object, err := s3a.metadata.GetObject(r.Bucket, r.Key)
+	object, err := s3a.metadata.GetObject(r.Context(), r.Bucket, r.Key)
 	if err != nil {
 		return err
 	}

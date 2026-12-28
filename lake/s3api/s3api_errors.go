@@ -25,8 +25,8 @@ var (
 	errInvalidURI         = &s3Error{"InvalidURI", "Couldn't parse the specified URI.", http.StatusBadRequest}
 	errInvalidRange       = &s3Error{"InvalidRange", "The requested range cannot be satisfied.", http.StatusRequestedRangeNotSatisfiable}
 	errKeyTooLong         = &s3Error{"KeyTooLongError", "Your key is too long.", http.StatusBadRequest}
-	errNoSuchBucket       = &s3Error{"NoSuchBucket", "The specified bucket does not exist.", http.StatusNotFound}
-	errNoSuchKey          = &s3Error{"NoSuchKey", "The specified key does not exist.", http.StatusNotFound}
+	ErrNoSuchBucket       = &s3Error{"NoSuchBucket", "The specified bucket does not exist.", http.StatusNotFound}
+	ErrNoSuchKey          = &s3Error{"NoSuchKey", "The specified key does not exist.", http.StatusNotFound}
 	errNotImplemented     = &s3Error{"NotImplemented", "A header you provided implies functionality that is not implemented.", http.StatusNotImplemented}
 	errPreconditionFailed = &s3Error{"PreconditionFailed", "At least one of the preconditions you specified did not hold.", http.StatusPreconditionFailed}
 	errServiceUnavailable = &s3Error{"ServiceUnavailable", "Service is unable to handle request.", http.StatusServiceUnavailable}

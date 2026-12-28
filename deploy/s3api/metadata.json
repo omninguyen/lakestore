@@ -1,0 +1,6 @@
+{
+  "store": "leveldb",
+  "leveldb": {
+    "dir": "deploy/s3api/metadata"
+  }
+}

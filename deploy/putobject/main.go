@@ -1,10 +1,11 @@
 // Command putobject stores a file as an object, so that reading can be tried
-// while the gateway has no PutObject. The gateway must not be running: only one
-// process can open the metadata store.
+// while the gateway has no PutObject. With LevelDB, the gateway must not be
+// running: only one process can open the store.
 package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -18,10 +19,11 @@ import (
 	"time"
 
 	"github.com/omninguyen/lakestore/lake/s3api"
+	_ "github.com/omninguyen/lakestore/lake/s3api/leveldb"
 )
 
 func main() {
-	metadata := flag.String("metadata", "deploy/s3api/metadata", "directory of the metadata store")
+	metadata := flag.String("metadata", "deploy/s3api/metadata.json", "path to the metadata configuration")
 	master := flag.String("master", "127.0.0.1:9333", "address of the SeaweedFS master")
 	chunkSize := flag.Int64("chunk", 8<<20, "size of a chunk in bytes")
 	contentType := flag.String("type", "", "Content-Type of the object")
@@ -43,6 +45,7 @@ func main() {
 }
 
 func put(metadata, master string, chunkSize int64, contentType, path, bucket, key string) (*s3api.ObjectMetadata, error) {
+	ctx := context.Background()
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -53,7 +56,7 @@ func put(metadata, master string, chunkSize int64, contentType, path, bucket, ke
 		return nil, err
 	}
 	defer store.Close()
-	if err := store.CreateBucket(bucket); err != nil {
+	if err := store.CreateBucket(ctx, bucket); err != nil {
 		return nil, err
 	}
 
@@ -79,7 +82,7 @@ func put(metadata, master string, chunkSize int64, contentType, path, bucket, ke
 		object.Chunks = append(object.Chunks, s3api.Chunk{FileID: fid, Size: int64(len(data))})
 	}
 	object.ETag = hex.EncodeToString(sum.Sum(nil))
-	return object, store.PutObject(bucket, key, object)
+	return object, store.PutObject(ctx, bucket, key, object)
 }
 
 // upload stores data on a volume server and returns its file ID.

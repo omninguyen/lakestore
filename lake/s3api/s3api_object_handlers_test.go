@@ -29,19 +29,18 @@ var testModified = time.Date(2026, 1, 2, 3, 4, 5, 678, time.UTC)
 type testGateway struct {
 	*httptest.Server
 	log     bytes.Buffer // read it only after closing the server
-	store   *MetadataStore
+	store   MetadataStore
 	seaweed *fakeSeaweed
 }
 
 func newTestGateway(t *testing.T) *testGateway {
 	t.Helper()
-	g := &testGateway{store: openTestStore(t, t.TempDir()), seaweed: newFakeSeaweed(t)}
-	t.Cleanup(func() { g.store.Close() })
+	g := &testGateway{store: memoryStore{}, seaweed: newFakeSeaweed(t)}
 	server := g.seaweed.addServer(t, map[string]string{"1,a": testData[:8], "2,b": testData[8:16], "3,c": testData[16:]})
 	for _, volume := range []string{"1", "2", "3"} {
 		g.seaweed.move(volume, server)
 	}
-	if err := g.store.CreateBucket("bkt"); err != nil {
+	if err := g.store.CreateBucket(t.Context(), "bkt"); err != nil {
 		t.Fatal(err)
 	}
 	for key, object := range map[string]*ObjectMetadata{
@@ -55,7 +54,7 @@ func newTestGateway(t *testing.T) *testGateway {
 		},
 		"empty": {ETag: "d41d8cd98f00b204e9800998ecf8427e", LastModified: testModified},
 	} {
-		if err := g.store.PutObject("bkt", key, object); err != nil {
+		if err := g.store.PutObject(t.Context(), "bkt", key, object); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -153,9 +152,9 @@ func TestReadObjectErrors(t *testing.T) {
 		headers []string
 		want    *s3Error
 	}{
-		{"/bkt/none", nil, errNoSuchKey},
-		{"/bkt/none", []string{"If-Match", "*"}, errNoSuchKey},
-		{"/none/key", nil, errNoSuchBucket},
+		{"/bkt/none", nil, ErrNoSuchKey},
+		{"/bkt/none", []string{"If-Match", "*"}, ErrNoSuchKey},
+		{"/none/key", nil, ErrNoSuchBucket},
 		{"/bkt/key", []string{"Range", "bytes=20-"}, errInvalidRange},
 		{"/bkt/empty", []string{"Range", "bytes=0-"}, errInvalidRange},
 		{"/bkt/key", []string{"If-Match", `"other"`}, errPreconditionFailed},
