@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -201,7 +202,7 @@ func (s *store) CompleteUpload(ctx context.Context, bucket, key, uploadID string
 	if _, err := s.GetUpload(ctx, bucket, key, uploadID); err != nil {
 		return err
 	}
-	parts, err := s.listParts(uploadID)
+	parts, err := s.listParts(uploadID, 0, math.MaxInt)
 	if err != nil {
 		return err
 	}
@@ -228,7 +229,7 @@ func (s *store) AbortUpload(ctx context.Context, bucket, key, uploadID string) (
 	if _, err := s.GetUpload(ctx, bucket, key, uploadID); err != nil {
 		return nil, err
 	}
-	parts, err := s.listParts(uploadID)
+	parts, err := s.listParts(uploadID, 0, math.MaxInt)
 	if err != nil {
 		return nil, err
 	}
@@ -238,12 +239,20 @@ func (s *store) AbortUpload(ctx context.Context, bucket, key, uploadID string) (
 	return parts, nil
 }
 
-// listParts returns the parts of an upload in the order of their numbers.
-func (s *store) listParts(uploadID string) ([]*s3api.PartMetadata, error) {
+func (s *store) ListParts(ctx context.Context, bucket, key, uploadID string, after, limit int) ([]*s3api.PartMetadata, error) {
+	if _, err := s.GetUpload(ctx, bucket, key, uploadID); err != nil {
+		return nil, err
+	}
+	return s.listParts(uploadID, after, limit)
+}
+
+func (s *store) listParts(uploadID string, after, limit int) ([]*s3api.PartMetadata, error) {
 	var parts []*s3api.PartMetadata
-	iter := s.db.NewIterator(util.BytesPrefix([]byte("part/"+uploadID+"/")), nil)
+	keys := util.BytesPrefix([]byte("part/" + uploadID + "/"))
+	keys.Start = partKey(uploadID, after+1)
+	iter := s.db.NewIterator(keys, nil)
 	defer iter.Release()
-	for iter.Next() {
+	for len(parts) < limit && iter.Next() {
 		part, err := decode[s3api.PartMetadata](iter.Key(), iter.Value())
 		if err != nil {
 			return nil, err

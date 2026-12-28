@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"sync"
@@ -297,8 +298,9 @@ func testUpload(t *testing.T, s s3api.MetadataStore) {
 		t.Helper()
 		_, getErr := s.GetUpload(ctx, bucket, key, uploadID)
 		_, putErr := s.PutPart(ctx, bucket, key, uploadID, newPart(1, "x"))
+		_, listErr := s.ListParts(ctx, bucket, key, uploadID, 0, 1)
 		_, abortErr := s.AbortUpload(ctx, bucket, key, uploadID)
-		for _, err := range []error{getErr, putErr, abortErr} {
+		for _, err := range []error{getErr, putErr, listErr, abortErr} {
 			if !errors.Is(err, want) {
 				t.Errorf("%s: %v, want %v", name, err, want)
 			}
@@ -323,6 +325,14 @@ func testUpload(t *testing.T, s s3api.MetadataStore) {
 	put(1, 2, "newer", newPart(2, "new"))
 
 	want := []*s3api.PartMetadata{newPart(1, "old"), newPart(2, "newer"), newPart(10, "old"), newPart(10000, "old")}
+	for _, tt := range []struct {
+		after, limit int
+		want         []*s3api.PartMetadata
+	}{{0, 9, want}, {0, 4, want}, {0, 3, want[:3]}, {1, 2, want[1:3]}, {3, 1, want[2:3]}, {9999, 9, want[3:]}, {10000, 9, nil}, {math.MaxInt32, 9, nil}} {
+		if got, err := s.ListParts(ctx, "bkt", "k", uploadID(1), tt.after, tt.limit); err != nil || len(got) != len(tt.want) || len(got) > 0 && !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("ListParts after %d, limit %d = %v, %v", tt.after, tt.limit, got, err)
+		}
+	}
 	if got, err := s.AbortUpload(ctx, "bkt", "k", uploadID(1)); err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("AbortUpload = %v, %v", got, err)
 	}
