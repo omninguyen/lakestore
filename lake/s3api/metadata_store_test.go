@@ -136,6 +136,17 @@ func (s *memoryStore) AbortUpload(_ context.Context, bucket, key, uploadID strin
 	return upload.list(), nil
 }
 
+func (s *memoryStore) ListParts(_ context.Context, bucket, key, uploadID string, after, limit int) ([]*PartMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	upload, err := s.upload(bucket, key, uploadID)
+	if err != nil {
+		return nil, err
+	}
+	parts := slices.DeleteFunc(upload.list(), func(part *PartMetadata) bool { return part.Number <= after })
+	return parts[:min(limit, len(parts))], nil
+}
+
 func (u *memoryUpload) list() []*PartMetadata {
 	return slices.SortedFunc(maps.Values(u.parts), func(a, b *PartMetadata) int { return a.Number - b.Number })
 }

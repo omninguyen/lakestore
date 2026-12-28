@@ -10,7 +10,8 @@ import (
 )
 
 // routeRequest sends a request through the router. It returns the request the
-// GetObject handler got, or else the S3 error code of the response.
+// GetObject handler got, or else the S3 error code of the response. For HEAD,
+// which has no body, that is the text of the status.
 func routeRequest(t *testing.T, method, uri string) (got *s3Request, code string) {
 	t.Helper()
 	router := newTestRouter(slog.New(slog.DiscardHandler), func(w http.ResponseWriter, r *s3Request) error {
@@ -25,8 +26,11 @@ func routeRequest(t *testing.T, method, uri string) (got *s3Request, code string
 	if w.Code < 400 {
 		t.Fatalf("%s %.60s: status %d, Location %q", method, uri, w.Code, w.Header().Get("Location"))
 	}
+	if method == http.MethodHead {
+		return nil, http.StatusText(w.Code)
+	}
 	var body errorResponse
-	if err := xml.Unmarshal(w.Body.Bytes(), &body); err != nil && method != http.MethodHead {
+	if err := xml.Unmarshal(w.Body.Bytes(), &body); err != nil {
 		t.Fatalf("%s %.60s: body %q: %v", method, uri, w.Body, err)
 	}
 	return nil, body.Code
@@ -120,11 +124,9 @@ func TestRoute(t *testing.T) {
 		{"GET", "/bkt/key?x-id=GetObject&annotation&annotationName=a", errNotImplemented},
 		{"GET", "/bkt/key?attributes", errNotImplemented},
 		{"GET", "/bkt/key?legal-hold", errNotImplemented},
-		{"GET", "/bkt/key?partNumber=1", errNotImplemented},
 		{"GET", "/bkt/key?retention", errNotImplemented},
 		{"GET", "/bkt/key?tagging", errNotImplemented},
 		{"GET", "/bkt/key?torrent", errNotImplemented},
-		{"GET", "/bkt/key?uploadId=u", errNotImplemented},
 		{"GET", "/bkt/key?versionId=v", errNotImplemented},
 
 		// Go does not parse these; the acl in them must not go unnoticed.
@@ -136,11 +138,12 @@ func TestRoute(t *testing.T) {
 		{"GET", "/bkt", errNotImplemented},
 		{"GET", "/bkt/", errNotImplemented},
 		{"HEAD", "/bkt/key?versionId=v", errNotImplemented},
-		{"HEAD", "/bkt/key?partNumber=1", errNotImplemented},
 		{"PUT", "/bkt/key?acl", errNotImplemented},
 		{"PUT", "/bkt/key?partNumber=1", errNotImplemented},
 		{"PUT", "/bkt/key?partNumber=1&uploadId=u&tagging", errNotImplemented},
 		{"HEAD", "/bkt/key?uploadId=u", errNotImplemented},
+		{"GET", "/bkt/key?uploadId=u&versionId=v", errNotImplemented},
+		{"GET", "/bkt/key?uploadId=u", ErrNoSuchUpload},
 		{"PUT", "/bkt/key?unknown", errNotImplemented},
 		{"PUT", "/bkt/key?x-id=UploadPart&tagging", errNotImplemented},
 		{"PUT", "/bkt/key?x-amz-checksum-crc32=AAAAAA%3D%3D", errNotImplemented},
@@ -155,6 +158,12 @@ func TestRoute(t *testing.T) {
 	}
 	for _, tt := range tests {
 		got, code := routeRequest(t, tt.method, tt.uri)
+		want := ""
+		if tt.err != nil && tt.method == "HEAD" {
+			want = http.StatusText(tt.err.Status)
+		} else if tt.err != nil {
+			want = tt.err.Code
+		}
 		switch {
 		case tt.err == nil:
 			if got == nil || got.Op != opGetObject {
@@ -162,8 +171,8 @@ func TestRoute(t *testing.T) {
 			}
 		case got != nil:
 			t.Errorf("%s %s: treated as GetObject", tt.method, tt.uri)
-		case code != tt.err.Code && tt.method != "HEAD": // errors to HEAD have no body
-			t.Errorf("%s %s: error %q, want %q", tt.method, tt.uri, code, tt.err.Code)
+		case code != want:
+			t.Errorf("%s %s: error %q, want %q", tt.method, tt.uri, code, want)
 		}
 	}
 }

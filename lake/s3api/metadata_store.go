@@ -63,6 +63,9 @@ type MetadataStore interface {
 	CompleteUpload(ctx context.Context, bucket, key, uploadID string, complete func(parts []*PartMetadata, current *ObjectMetadata) (*ObjectMetadata, error)) error
 	// AbortUpload removes an upload and all its parts, and returns the parts.
 	AbortUpload(ctx context.Context, bucket, key, uploadID string) ([]*PartMetadata, error)
+	// ListParts returns the parts with numbers above after in the order of their
+	// numbers, but no more than limit, which is not 0.
+	ListParts(ctx context.Context, bucket, key, uploadID string, after, limit int) ([]*PartMetadata, error)
 	Close() error
 }
 
@@ -77,6 +80,14 @@ type ObjectMetadata struct {
 	Checksum     *Checksum         `json:"checksum,omitempty"`
 	Chunks       []Chunk           `json:"chunks,omitempty"`   // in the order of the data
 	UploadID     string            `json:"uploadId,omitempty"` // if it was uploaded in parts
+	Parts        []ObjectPart      `json:"parts,omitempty"`    // these parts, in the order of the data
+}
+
+// ObjectPart is a part that an object was uploaded in.
+type ObjectPart struct {
+	Number   int    `json:"number"`
+	Size     int64  `json:"size"`
+	Checksum string `json:"checksum"` // the algorithm is that of the object
 }
 
 // maxObjectChunks keeps the metadata of an object below 5 MB, because databases

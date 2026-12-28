@@ -35,6 +35,7 @@ var (
 	errInvalidLocationConstraint     = &s3Error{"InvalidLocationConstraint", "The specified location constraint is not valid.", http.StatusBadRequest}
 	errInvalidPart                   = &s3Error{"InvalidPart", "One or more of the specified parts could not be found. The part might not have been uploaded, or the specified entity tag might not have matched the part's entity tag.", http.StatusBadRequest}
 	errInvalidPartOrder              = &s3Error{"InvalidPartOrder", "The list of parts was not in ascending order. The parts list must be specified in order by part number.", http.StatusBadRequest}
+	errInvalidPartNumber             = &s3Error{"InvalidPartNumber", "The requested partnumber is not satisfiable.", http.StatusRequestedRangeNotSatisfiable}
 	errInvalidRange                  = &s3Error{"InvalidRange", "The requested range cannot be satisfied.", http.StatusRequestedRangeNotSatisfiable}
 	errInvalidStorageClass           = &s3Error{"InvalidStorageClass", "The storage class you specified is not valid.", http.StatusBadRequest}
 	errKeyTooLong                    = &s3Error{"KeyTooLongError", "Your key is too long.", http.StatusBadRequest}
@@ -58,8 +59,9 @@ var (
 	errMalformedTrailer = &s3Error{"MalformedTrailerError", "The request contained trailing data that was not well-formed or did not conform to our published schema.", http.StatusBadRequest}
 )
 
-// errInvalidPartNumber is not in the documentation of UploadPart.
-var errInvalidPartNumber = &s3Error{"InvalidArgument", "Part number must be an integer between 1 and 10000, inclusive", http.StatusBadRequest}
+func invalidArgument(message string) *s3Error {
+	return &s3Error{"InvalidArgument", message, http.StatusBadRequest}
+}
 
 func invalidRequest(message string) *s3Error {
 	return &s3Error{"InvalidRequest", message, http.StatusBadRequest}

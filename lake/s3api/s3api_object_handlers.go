@@ -45,11 +45,18 @@ var responseOverrides = map[string]string{
 	"response-expires":             "Expires",
 }
 
-func (s3a *S3ApiServer) readObject(w http.ResponseWriter, r *s3Request) error {
+func checkReadHeaders(h http.Header) error {
 	for _, name := range unsupportedReadHeaders {
-		if r.Header.Get(name) != "" {
+		if h.Get(name) != "" {
 			return errNotImplemented
 		}
+	}
+	return nil
+}
+
+func (s3a *S3ApiServer) readObject(w http.ResponseWriter, r *s3Request) error {
+	if err := checkReadHeaders(r.Header); err != nil {
+		return err
 	}
 	object, err := s3a.metadata.GetObject(r.Context(), r.Bucket, r.Key)
 	if err != nil {
@@ -69,13 +76,12 @@ func (s3a *S3ApiServer) readObject(w http.ResponseWriter, r *s3Request) error {
 		return nil
 	}
 
-	offset, length, partial := int64(0), object.Size, false
-	if ifRangeMatches(r.Header.Get("If-Range"), object) {
-		offset, length, partial, err = parseRange(r.Header.Get("Range"), object.Size)
-		if err != nil {
+	data, err := r.selectData(object)
+	if err != nil {
+		if err == errInvalidRange || err == errInvalidPartNumber {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", object.Size))
-			return err
 		}
+		return err
 	}
 
 	// Get hold of the data before sending anything, so that a failure can
@@ -83,7 +89,7 @@ func (s3a *S3ApiServer) readObject(w http.ResponseWriter, r *s3Request) error {
 	var ranges []chunkRange
 	var body io.ReadCloser
 	if r.Method != http.MethodHead {
-		ranges = chunkRanges(object.Chunks, offset, length)
+		ranges = chunkRanges(object.Chunks, data.offset, data.length)
 	}
 	if len(ranges) > 0 {
 		if body, err = s3a.volumes.open(r.Context(), ranges[0]); err != nil {
@@ -92,12 +98,18 @@ func (s3a *S3ApiServer) readObject(w http.ResponseWriter, r *s3Request) error {
 	}
 
 	setObjectHeaders(w.Header(), r, object)
-	if !partial && strings.EqualFold(r.Header.Get("X-Amz-Checksum-Mode"), "ENABLED") {
-		setChecksum(w.Header(), object.Checksum)
+	if data.checksum != nil && strings.EqualFold(r.Header.Get("X-Amz-Checksum-Mode"), "ENABLED") {
+		setChecksum(w.Header(), data.checksum)
+		w.Header().Set("x-amz-checksum-type", object.Checksum.kind()) // also with that of a part
 	}
-	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-	if partial {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+length-1, object.Size))
+	if data.byPart && len(object.Parts) > 0 {
+		w.Header().Set("x-amz-mp-parts-count", strconv.Itoa(len(object.Parts)))
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(data.length, 10))
+	if data.partial {
+		if data.length > 0 { // the header cannot describe an empty part
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", data.offset, data.offset+data.length-1, object.Size))
+		}
 		w.WriteHeader(http.StatusPartialContent)
 	} else {
 		w.WriteHeader(http.StatusOK)
@@ -115,6 +127,66 @@ func (s3a *S3ApiServer) readObject(w http.ResponseWriter, r *s3Request) error {
 		}
 	}
 	return nil
+}
+
+// selection is the data of an object that a read asks for.
+type selection struct {
+	offset, length int64
+	partial        bool      // it answers a request for a part, which can be all there is
+	byPart         bool      // the request has a part number
+	checksum       *Checksum // nil if there is none of just this data
+}
+
+// selectData returns which data of the object to send.
+func (r *s3Request) selectData(object *ObjectMetadata) (selection, error) {
+	data := selection{length: object.Size, checksum: object.Checksum, byPart: r.URL.Query().Has("partNumber")}
+	if data.byPart {
+		number, err := r.partNumber()
+		if err != nil {
+			return data, err
+		}
+		if r.Header.Get("Range") != "" {
+			return data, invalidRequest("Cannot specify both Range header and partNumber query parameter")
+		}
+		data.partial = object.Size > 0
+		for _, part := range object.Parts {
+			data.length = part.Size
+			if part.Number == number {
+				data.checksum = object.partChecksum(part)
+				return data, nil
+			}
+			data.offset += part.Size
+		}
+		if len(object.Parts) > 0 || number > 1 {
+			return data, errInvalidPartNumber
+		}
+		return data, nil // an object that was not uploaded in parts is its own part 1
+	}
+
+	if !ifRangeMatches(r.Header.Get("If-Range"), object) {
+		return data, nil
+	}
+	var err error
+	data.offset, data.length, data.partial, err = parseRange(r.Header.Get("Range"), object.Size)
+	if data.partial {
+		// S3 also sends the checksum of a part for a range that is just this part.
+		data.checksum = nil
+		offset := int64(0)
+		for _, part := range object.Parts {
+			if offset == data.offset && part.Size == data.length {
+				data.checksum = object.partChecksum(part)
+			}
+			offset += part.Size
+		}
+	}
+	return data, err
+}
+
+func (o *ObjectMetadata) partChecksum(part ObjectPart) *Checksum {
+	if o.Checksum == nil {
+		return nil
+	}
+	return &Checksum{Algorithm: o.Checksum.Algorithm, Value: part.Checksum}
 }
 
 func setValidators(h http.Header, object *ObjectMetadata) {
