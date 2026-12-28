@@ -17,6 +17,7 @@ const (
 	opCreateBucket operation = "CreateBucket"
 	opGetObject    operation = "GetObject"
 	opHeadObject   operation = "HeadObject"
+	opPutObject    operation = "PutObject"
 )
 
 // s3Request is an HTTP request together with what the router found out about
@@ -97,6 +98,8 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 		bucket.Methods(http.MethodPut).Path(path).MatcherFunc(storesResource).
 			Handler(s3a.handle(opCreateBucket, s3a.CreateBucketHandler))
 	}
+	bucket.Methods(http.MethodPut).Path(objectPath).MatcherFunc(storesResource).
+		Handler(s3a.handle(opPutObject, s3a.PutObjectHandler))
 	return router
 }
 

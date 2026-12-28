@@ -139,7 +139,7 @@ func TestVerifiedBody(t *testing.T) {
 		for _, size := range []int{1, 5, 100} {
 			r := &s3Request{Request: httptest.NewRequest("PUT", "/bkt", strings.NewReader(body))}
 			r.Header.Set("x-amz-content-sha256", hex.EncodeToString(sum[:]))
-			reader, err := r.verifiedBody()
+			reader, err := r.verifiedBody(httptest.NewRecorder())
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -28,6 +28,9 @@ type MetadataStore interface {
 	// If check is not nil, it gets the current object, or nil if there is none,
 	// and an error from it is returned instead of writing. No other write to
 	// the key may come in between. A store may call check more than once.
+	//
+	// After an error other than ErrNoSuchBucket and those from check, the
+	// object may have been written.
 	PutObject(ctx context.Context, bucket, key string, object *ObjectMetadata, check func(current *ObjectMetadata) error) error
 	// GetObject returns ErrNoSuchBucket or ErrNoSuchKey if there is no such
 	// object.
@@ -43,7 +46,8 @@ type ObjectMetadata struct {
 	LastModified time.Time         `json:"lastModified"`
 	Headers      map[string]string `json:"headers,omitempty"`      // such as Content-Type
 	UserMetadata map[string]string `json:"userMetadata,omitempty"` // names without x-amz-meta-
-	Chunks       []Chunk           `json:"chunks,omitempty"`       // in the order of the data
+	Checksum     *Checksum         `json:"checksum,omitempty"`
+	Chunks       []Chunk           `json:"chunks,omitempty"` // in the order of the data
 }
 
 // Chunk is a part of an object's data, stored as one file on a volume server.

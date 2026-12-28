@@ -58,7 +58,7 @@ func newTestGateway(t *testing.T) *testGateway {
 			t.Fatal(err)
 		}
 	}
-	s3a := &S3ApiServer{log: slog.New(slog.NewTextHandler(&g.log, nil)), metadata: g.store, volumes: newVolumeClient(g.seaweed.master)}
+	s3a := &S3ApiServer{log: slog.New(slog.NewTextHandler(&g.log, nil)), metadata: g.store, volumes: newTestVolumeClient(g.seaweed.master)}
 	g.Server = httptest.NewServer(s3a.newRouter())
 	t.Cleanup(g.Close)
 	return g
