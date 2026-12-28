@@ -141,6 +141,8 @@ func TestRoute(t *testing.T) {
 		{"GET", "/bkt/?list-type=2&encoding-type=x", invalidArgument("")},
 		{"GET", "/bkt/?list-type=2&unknown&encoding-type=x", invalidArgument("")},
 		{"GET", "/bkt?list-type=3", errNotImplemented},
+		{"GET", "/bkt?uploads&max-uploads=0", invalidArgument("")},
+		{"GET", "/bkt?uploads&versions", errNotImplemented},
 		{"GET", "/bkt?versions", errNotImplemented},
 		{"GET", "/bkt/?versions&list-type=2", errNotImplemented},
 		{"GET", "/bkt/?policy=", errNotImplemented},

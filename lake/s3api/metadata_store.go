@@ -82,6 +82,11 @@ type MetadataStore interface {
 	// ListParts returns the parts with numbers above after in the order of their
 	// numbers, but no more than limit, which is not 0.
 	ListParts(ctx context.Context, bucket, key, uploadID string, after, limit int) ([]*PartMetadata, error)
+	// ListUploads returns the uploads whose keys a query selects, and common
+	// prefixes, in the order of their keys, and then of their IDs. If afterID is
+	// not empty, the list begins with the uploads of the key query.After whose
+	// IDs sort after it. It returns ErrNoSuchBucket if there is no such bucket.
+	ListUploads(ctx context.Context, bucket string, query ListQuery, afterID string) ([]*ListedUpload, error)
 
 	// AddGarbage keeps chunks that never got an owner.
 	AddGarbage(ctx context.Context, garbage *Garbage) error
@@ -164,6 +169,17 @@ type UploadMetadata struct {
 	// Empty if the client did not choose a checksum.
 	ChecksumAlgorithm string `json:"checksumAlgorithm,omitempty"`
 	ChecksumType      string `json:"checksumType,omitempty"`
+}
+
+// ListedUpload is what a list says about a multipart upload. As in ListedObject,
+// the names in JSON are those in UploadMetadata.
+type ListedUpload struct {
+	Key               string    `json:"-"`
+	CommonPrefix      bool      `json:"-"` // Key is a common prefix, and the rest is empty
+	UploadID          string    `json:"-"`
+	Initiated         time.Time `json:"initiated"`
+	ChecksumAlgorithm string    `json:"checksumAlgorithm,omitempty"`
+	ChecksumType      string    `json:"checksumType,omitempty"`
 }
 
 // PartMetadata is what the gateway knows about a part of a multipart upload,

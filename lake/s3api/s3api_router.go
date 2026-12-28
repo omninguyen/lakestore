@@ -26,6 +26,7 @@ const (
 	opHeadBucket              operation = "HeadBucket"
 	opHeadObject              operation = "HeadObject"
 	opListBuckets             operation = "ListBuckets"
+	opListMultipartUploads    operation = "ListMultipartUploads"
 	opListObjects             operation = "ListObjects"
 	opListObjectsV2           operation = "ListObjectsV2"
 	opListParts               operation = "ListParts"
@@ -94,7 +95,6 @@ var readBucketOtherQueries = []string{
 	"requestPayment",
 	"session",
 	"tagging",
-	"uploads",
 	"versioning",
 	"versions",
 	"website",
@@ -170,6 +170,8 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 			Handler(s3a.handle(opHeadBucket, s3a.HeadBucketHandler))
 		bucket.Methods(http.MethodGet).Path(path).Queries("location", "").
 			Handler(s3a.handle(opGetBucketLocation, s3a.GetBucketLocationHandler))
+		bucket.Methods(http.MethodGet).Path(path).Queries("uploads", "").
+			Handler(s3a.handle(opListMultipartUploads, s3a.ListMultipartUploadsHandler))
 		bucket.Methods(http.MethodGet).Path(path).Queries("list-type", "2").
 			Handler(s3a.handle(opListObjectsV2, s3a.ListObjectsV2Handler))
 		bucket.Methods(http.MethodGet).Path(path).Queries("list-type", "").Handler(notImplemented)

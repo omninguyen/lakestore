@@ -235,6 +235,7 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 	t.Run("List", func(t *testing.T) { testList(t, s) })
 	t.Run("ListDuringWrites", func(t *testing.T) { testListDuringWrites(t, s) })
 	t.Run("Upload", func(t *testing.T) { testUpload(t, s) })
+	t.Run("ListUploads", func(t *testing.T) { testListUploads(t, s) })
 	t.Run("CompleteUpload", func(t *testing.T) { testCompleteUpload(t, s) })
 	t.Run("ConcurrentCompletion", func(t *testing.T) { testConcurrentCompletion(t, s) })
 	t.Run("WriteDuringCompletion", func(t *testing.T) { testWriteDuringCompletion(t, s) })
@@ -416,17 +417,12 @@ func selected(keys []string, query s3api.ListQuery) []s3api.ListedObject {
 	return list
 }
 
-func testList(t *testing.T, s s3api.MetadataStore) {
-	ctx := t.Context()
-	for _, bucket := range []string{"list", "list-2", "list0", "lis", "list.none"} {
-		if err := s.CreateBucket(ctx, bucket); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// The texts have what sorts first and last, and what a database could take
-	// for a separator.
-	random := rand.New(rand.NewPCG(1, 2))
-	text := func(maxParts int) string {
+// randomText returns a source of random numbers, and a function that puts up to
+// maxParts texts together. They have what sorts first and last, and what a
+// database could take for a separator.
+func randomText() (random *rand.Rand, text func(maxParts int) string) {
+	random = rand.New(rand.NewPCG(1, 2))
+	return random, func(maxParts int) string {
 		parts := []string{"a", "b", "/", "//", "\x00", "\x01", "\xf4\x8f\xbf\xbf", "é", "/a", "0"}
 		var b strings.Builder
 		for range random.IntN(maxParts + 1) {
@@ -434,6 +430,16 @@ func testList(t *testing.T, s s3api.MetadataStore) {
 		}
 		return b.String()
 	}
+}
+
+func testList(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	for _, bucket := range []string{"list", "list-2", "list0", "lis", "list.none"} {
+		if err := s.CreateBucket(ctx, bucket); err != nil {
+			t.Fatal(err)
+		}
+	}
+	random, text := randomText()
 	keys := map[string]bool{"a/": true, "a": true, "a/b/c": true}
 	for len(keys) < 300 {
 		if key := text(6); key != "" {
@@ -574,6 +580,109 @@ func newUpload(contentType string) *s3api.UploadMetadata {
 		ChecksumAlgorithm: "CRC32",
 		ChecksumType:      "COMPOSITE",
 	}
+}
+
+func testListUploads(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	for _, bucket := range []string{"uploads", "uploads-2", "uploads0", "uploads.none"} {
+		if err := s.CreateBucket(ctx, bucket); err != nil {
+			t.Fatal(err)
+		}
+	}
+	random, text := randomText()
+	uploads := make(map[[2]string]bool) // by key and ID
+	for len(uploads) < 200 {
+		if key := text(4); key != "" {
+			uploads[[2]string{key, uploadID(random.IntN(50))}] = true
+		}
+	}
+	sorted := slices.SortedFunc(maps.Keys(uploads), func(a, b [2]string) int { return slices.Compare(a[:], b[:]) })
+	for upload := range uploads {
+		if err := s.CreateUpload(ctx, "uploads", upload[0], upload[1], newUpload("")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bucket := range []string{"uploads-2", "uploads0"} { // sort around it
+		if err := s.CreateUpload(ctx, bucket, "a/other", uploadID(1), newUpload("")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// selected goes through all uploads, unlike a store.
+	selected := func(query s3api.ListQuery, afterID string) (list []s3api.ListedUpload) {
+		seen := make(map[string]bool)
+		for _, upload := range sorted {
+			key, id := upload[0], upload[1]
+			rest, ok := strings.CutPrefix(key, query.Prefix)
+			if !ok || len(list) == query.Limit {
+				continue
+			}
+			if query.Delimiter != "" && strings.Contains(rest, query.Delimiter) {
+				prefix := query.Prefix + strings.SplitAfterN(rest, query.Delimiter, 2)[0]
+				if prefix > query.After && !seen[prefix] {
+					seen[prefix] = true
+					list = append(list, s3api.ListedUpload{Key: prefix, CommonPrefix: true})
+				}
+			} else if key > query.After || key == query.After && afterID != "" && id > afterID {
+				metadata := newUpload("")
+				list = append(list, s3api.ListedUpload{Key: key, UploadID: id, Initiated: metadata.Initiated, ChecksumAlgorithm: "CRC32", ChecksumType: "COMPOSITE"})
+			}
+		}
+		return list
+	}
+	list := func(query s3api.ListQuery, afterID string) []s3api.ListedUpload {
+		t.Helper()
+		got, err := s.ListUploads(ctx, "uploads", query, afterID)
+		if err != nil {
+			t.Fatalf("ListUploads(%+v, %q): %v", query, afterID, err)
+		}
+		var items []s3api.ListedUpload
+		for _, item := range got {
+			items = append(items, *item)
+		}
+		if want := selected(query, afterID); !reflect.DeepEqual(items, want) {
+			t.Fatalf("ListUploads(%+v, %q) = %.500v, want %.500v", query, afterID, items, want)
+		}
+		return items
+	}
+	for range 2000 {
+		query := s3api.ListQuery{Prefix: text(2), Delimiter: text(1), After: text(4), Limit: 1 + random.IntN(20)}
+		if random.IntN(2) == 0 {
+			query.After = sorted[random.IntN(len(sorted))][0]
+		}
+		afterID := ""
+		if query.After != "" && random.IntN(2) == 0 {
+			afterID = uploadID(random.IntN(50))
+		}
+		list(query, afterID)
+	}
+	for _, delimiter := range []string{"", "/", "a"} { // page by page
+		query, afterID := s3api.ListQuery{Delimiter: delimiter, Limit: 7}, ""
+		var all []s3api.ListedUpload
+		for {
+			page := list(query, afterID)
+			all = append(all, page...)
+			if len(page) < query.Limit {
+				break
+			}
+			query.After, afterID = page[len(page)-1].Key, page[len(page)-1].UploadID
+		}
+		if want := selected(s3api.ListQuery{Delimiter: delimiter, Limit: math.MaxInt}, ""); !reflect.DeepEqual(all, want) {
+			t.Errorf("pages with delimiter %q have %d items, want %d", delimiter, len(all), len(want))
+		}
+	}
+
+	for bucket, want := range map[string]error{"uploads.none": nil, "other": s3api.ErrNoSuchBucket} {
+		if got, err := s.ListUploads(ctx, bucket, s3api.ListQuery{Limit: 1}, ""); len(got) != 0 || !errors.Is(err, want) {
+			t.Errorf("ListUploads of %q = %v, %v", bucket, got, err)
+		}
+	}
+	first := sorted[0]
+	if err := s.AbortUpload(ctx, "uploads", first[0], first[1]); err != nil {
+		t.Fatal(err)
+	}
+	sorted = sorted[1:]
+	list(s3api.ListQuery{Limit: 1000}, "")
 }
 
 func newPart(number int, etag string) *s3api.PartMetadata {

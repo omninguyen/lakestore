@@ -235,6 +235,31 @@ func (s *memoryStore) ListParts(_ context.Context, bucket, key, uploadID string,
 	return parts[:min(limit, len(parts))], nil
 }
 
+func (s *memoryStore) ListUploads(_ context.Context, bucket string, query ListQuery, afterID string) ([]*ListedUpload, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.buckets[bucket] == nil {
+		return nil, ErrNoSuchBucket
+	}
+	var list []*ListedUpload
+	seen := make(map[string]bool)
+	for _, id := range slices.SortedFunc(maps.Keys(s.uploads), func(a, b [3]string) int { return slices.Compare(a[:], b[:]) }) {
+		key, uploadID, upload := id[1], id[2], s.uploads[id].metadata
+		if id[0] != bucket || !strings.HasPrefix(key, query.Prefix) || len(list) == query.Limit {
+			continue
+		}
+		if prefix, ok := query.CommonPrefix(key); ok {
+			if prefix > query.After && !seen[prefix] {
+				seen[prefix] = true
+				list = append(list, &ListedUpload{Key: prefix, CommonPrefix: true})
+			}
+		} else if key > query.After || key == query.After && afterID != "" && uploadID > afterID {
+			list = append(list, &ListedUpload{key, false, uploadID, upload.Initiated, upload.ChecksumAlgorithm, upload.ChecksumType})
+		}
+	}
+	return list, nil
+}
+
 func (u *memoryUpload) list() []*PartMetadata {
 	return slices.SortedFunc(maps.Values(u.parts), func(a, b *PartMetadata) int { return a.Number - b.Number })
 }
