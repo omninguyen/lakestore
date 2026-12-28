@@ -222,6 +222,9 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 		}
 	})
 
+	t.Run("Upload", func(t *testing.T) { testUpload(t, s) })
+	t.Run("ConcurrentParts", func(t *testing.T) { testConcurrentParts(t, s) })
+
 	t.Run("CreateExisting", func(t *testing.T) {
 		if err := s.CreateBucket(ctx, "bkt"); !errors.Is(err, s3api.ErrBucketAlreadyOwnedByYou) {
 			t.Errorf("CreateBucket: %v", err)
@@ -235,8 +238,155 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 		}
 		s := open(t)
 		check(t, s)
+		if parts, err := s.AbortUpload(ctx, "bkt", "k", uploadID(0)); err != nil || !reflect.DeepEqual(parts, []*s3api.PartMetadata{newPart(7, "kept")}) {
+			t.Errorf("AbortUpload of an older upload: %v, %v", parts, err)
+		}
 		if err := s.Close(); err != nil {
 			t.Error(err)
 		}
 	})
+}
+
+// uploadID returns a different upload ID for each number.
+func uploadID(n int) string { return fmt.Sprintf("%032x", n) }
+
+func newUpload(contentType string) *s3api.UploadMetadata {
+	return &s3api.UploadMetadata{
+		Initiated:         time.Date(2026, 1, 2, 3, 4, 5, 678, time.UTC),
+		Headers:           map[string]string{"Content-Type": contentType},
+		UserMetadata:      map[string]string{"owner": "ảnh"},
+		ChecksumAlgorithm: "CRC32",
+		ChecksumType:      "COMPOSITE",
+	}
+}
+
+func newPart(number int, etag string) *s3api.PartMetadata {
+	object := NewObject(etag)
+	return &s3api.PartMetadata{
+		Number:       number,
+		Size:         object.Size,
+		ETag:         etag,
+		LastModified: object.LastModified,
+		Checksum:     object.Checksum,
+		Chunks:       object.Chunks,
+	}
+}
+
+func testUpload(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	if err := s.CreateUpload(ctx, "other", "k", uploadID(99), newUpload("")); !errors.Is(err, s3api.ErrNoSuchBucket) {
+		t.Errorf("CreateUpload in a missing bucket: %v", err)
+	}
+	// The first one stays until the store is opened again.
+	keys := []string{"k", "k", "k\x00", "k/" + uploadID(1), "k\x00" + uploadID(1), strings.Repeat("\x00", 1024)}
+	for i, key := range keys {
+		if err := s.CreateUpload(ctx, "bkt", key, uploadID(i), newUpload(fmt.Sprint(i))); err != nil {
+			t.Fatalf("CreateUpload(%q): %v", key, err)
+		}
+	}
+	for i, key := range keys {
+		if got, err := s.GetUpload(ctx, "bkt", key, uploadID(i)); err != nil || !reflect.DeepEqual(got, newUpload(fmt.Sprint(i))) {
+			t.Errorf("GetUpload(%q) = %v, %v", key, got, err)
+		}
+	}
+	missing := func(name string, want error, bucket, key, uploadID string) {
+		t.Helper()
+		_, getErr := s.GetUpload(ctx, bucket, key, uploadID)
+		_, putErr := s.PutPart(ctx, bucket, key, uploadID, newPart(1, "x"))
+		_, abortErr := s.AbortUpload(ctx, bucket, key, uploadID)
+		for _, err := range []error{getErr, putErr, abortErr} {
+			if !errors.Is(err, want) {
+				t.Errorf("%s: %v, want %v", name, err, want)
+			}
+		}
+	}
+	missing("other ID", s3api.ErrNoSuchUpload, "bkt", "k", uploadID(50))
+	missing("ID of another key", s3api.ErrNoSuchUpload, "bkt", "k", uploadID(2))
+	missing("upload in another bucket", s3api.ErrNoSuchUpload, "bkt2", "k", uploadID(1))
+	missing("missing bucket", s3api.ErrNoSuchBucket, "other", "k", uploadID(1))
+
+	put := func(upload, number int, etag string, want *s3api.PartMetadata) {
+		t.Helper()
+		if got, err := s.PutPart(ctx, "bkt", keys[upload], uploadID(upload), newPart(number, etag)); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("PutPart(%d) replaced %v, %v; want %v", number, got, err, want)
+		}
+	}
+	put(0, 7, "kept", nil)
+	for _, number := range []int{10000, 2, 1, 10} {
+		put(1, number, "old", nil)
+	}
+	put(1, 2, "new", newPart(2, "old"))
+	put(1, 2, "newer", newPart(2, "new"))
+
+	want := []*s3api.PartMetadata{newPart(1, "old"), newPart(2, "newer"), newPart(10, "old"), newPart(10000, "old")}
+	if got, err := s.AbortUpload(ctx, "bkt", "k", uploadID(1)); err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("AbortUpload = %v, %v", got, err)
+	}
+	missing("aborted upload", s3api.ErrNoSuchUpload, "bkt", "k", uploadID(1))
+	for i, key := range keys {
+		if _, err := s.GetUpload(ctx, "bkt", key, uploadID(i)); i != 1 && err != nil {
+			t.Errorf("GetUpload(%q) after another was aborted: %v", key, err)
+		}
+	}
+	if _, err := s.GetObject(ctx, "bkt", "k"); !errors.Is(err, s3api.ErrNoSuchKey) {
+		t.Errorf("GetObject of an unfinished upload: %v", err)
+	}
+}
+
+// Every part must come back exactly once: when it is replaced, when the upload
+// ends, or because it was refused. Otherwise its data would never be deleted.
+func testConcurrentParts(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	for round := range 5 {
+		id := uploadID(100 + round)
+		if err := s.CreateUpload(ctx, "bkt2", "parts", id, newUpload("")); err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		returned := make(map[string]int)
+		add := func(parts ...*s3api.PartMetadata) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, part := range parts {
+				returned[part.ETag]++
+			}
+		}
+		const writers, writes = 8, 10
+		started := make(chan struct{}, writers*writes)
+		var wg sync.WaitGroup
+		for i := range writers {
+			wg.Go(func() {
+				for j := range writes {
+					part := newPart(1+j%2, fmt.Sprintf("%d-%d", i, j))
+					replaced, err := s.PutPart(ctx, "bkt2", "parts", id, part)
+					switch {
+					case errors.Is(err, s3api.ErrNoSuchUpload):
+						add(part)
+					case err != nil:
+						t.Errorf("PutPart: %v", err)
+					case replaced != nil:
+						add(replaced)
+					}
+					started <- struct{}{}
+				}
+			})
+		}
+		for range writers * writes / 2 {
+			<-started
+		}
+		parts, err := s.AbortUpload(ctx, "bkt2", "parts", id)
+		if err != nil {
+			t.Errorf("AbortUpload: %v", err)
+		}
+		add(parts...)
+		wg.Wait()
+		if len(returned) != writers*writes {
+			t.Errorf("%d of %d parts came back", len(returned), writers*writes)
+		}
+		for etag, times := range returned {
+			if times != 1 {
+				t.Errorf("part %s came back %d times", etag, times)
+			}
+		}
+	}
 }

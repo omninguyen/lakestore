@@ -35,6 +35,22 @@ type MetadataStore interface {
 	// GetObject returns ErrNoSuchBucket or ErrNoSuchKey if there is no such
 	// object.
 	GetObject(ctx context.Context, bucket, key string) (*ObjectMetadata, error)
+
+	// CreateUpload adds a multipart upload. The ID differs from that of any
+	// other upload. It returns ErrNoSuchBucket if there is no such bucket.
+	CreateUpload(ctx context.Context, bucket, key, uploadID string, upload *UploadMetadata) error
+	// GetUpload returns ErrNoSuchBucket or ErrNoSuchUpload if there is no such
+	// upload, and so do the methods below.
+	GetUpload(ctx context.Context, bucket, key, uploadID string) (*UploadMetadata, error)
+	// PutPart adds a part to an upload. It returns the part with the same
+	// number that this one replaces, or nil. Once an upload has ended, no part
+	// can be added to it.
+	//
+	// After an error other than those of GetUpload, the part may have been
+	// written.
+	PutPart(ctx context.Context, bucket, key, uploadID string, part *PartMetadata) (replaced *PartMetadata, err error)
+	// AbortUpload removes an upload and all its parts, and returns the parts.
+	AbortUpload(ctx context.Context, bucket, key, uploadID string) ([]*PartMetadata, error)
 	Close() error
 }
 
@@ -48,6 +64,28 @@ type ObjectMetadata struct {
 	UserMetadata map[string]string `json:"userMetadata,omitempty"` // names without x-amz-meta-
 	Checksum     *Checksum         `json:"checksum,omitempty"`
 	Chunks       []Chunk           `json:"chunks,omitempty"` // in the order of the data
+}
+
+// UploadMetadata is what the gateway knows about a multipart upload, stored as
+// JSON too.
+type UploadMetadata struct {
+	Initiated    time.Time         `json:"initiated"`
+	Headers      map[string]string `json:"headers,omitempty"` // for the object
+	UserMetadata map[string]string `json:"userMetadata,omitempty"`
+	// Empty if the client did not choose a checksum.
+	ChecksumAlgorithm string `json:"checksumAlgorithm,omitempty"`
+	ChecksumType      string `json:"checksumType,omitempty"`
+}
+
+// PartMetadata is what the gateway knows about a part of a multipart upload,
+// stored as JSON too.
+type PartMetadata struct {
+	Number       int       `json:"number"`
+	Size         int64     `json:"size"`
+	ETag         string    `json:"etag"` // without quotes
+	LastModified time.Time `json:"lastModified"`
+	Checksum     *Checksum `json:"checksum,omitempty"`
+	Chunks       []Chunk   `json:"chunks,omitempty"`
 }
 
 // Chunk is a part of an object's data, stored as one file on a volume server.
@@ -122,12 +160,33 @@ func (s checkedStore) PutObject(ctx context.Context, bucket, key string, object 
 	if err := checkKey(key); err != nil {
 		return err
 	}
-	size := int64(0)
-	for _, chunk := range object.Chunks {
-		size += chunk.Size
-	}
-	if size != object.Size {
-		return fmt.Errorf("the chunks hold %d bytes, but the object has %d", size, object.Size)
+	if err := checkChunks(object.Chunks, object.Size); err != nil {
+		return err
 	}
 	return s.MetadataStore.PutObject(ctx, bucket, key, object, check)
+}
+
+func (s checkedStore) CreateUpload(ctx context.Context, bucket, key, uploadID string, upload *UploadMetadata) error {
+	if err := checkKey(key); err != nil {
+		return err
+	}
+	return s.MetadataStore.CreateUpload(ctx, bucket, key, uploadID, upload)
+}
+
+func (s checkedStore) PutPart(ctx context.Context, bucket, key, uploadID string, part *PartMetadata) (*PartMetadata, error) {
+	if err := checkChunks(part.Chunks, part.Size); err != nil {
+		return nil, err
+	}
+	return s.MetadataStore.PutPart(ctx, bucket, key, uploadID, part)
+}
+
+func checkChunks(chunks []Chunk, want int64) error {
+	size := int64(0)
+	for _, chunk := range chunks {
+		size += chunk.Size
+	}
+	if size != want {
+		return fmt.Errorf("the chunks hold %d bytes instead of %d", size, want)
+	}
+	return nil
 }

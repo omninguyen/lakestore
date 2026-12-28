@@ -145,3 +145,17 @@ func TestStoreAfterFailedSync(t *testing.T) {
 		t.Errorf("writing after a restart: %v", err)
 	}
 }
+
+// S3 lists uploads by key, and those of one key by when they were started.
+func TestUploadKeyOrder(t *testing.T) {
+	last := ""
+	for _, key := range []string{"\x00", "\x00\x00", "a", "a\x00", "a\x00a", "a\x01", "a!", "a/", "a/b", "ab", "é"} {
+		for _, id := range []string{"0a", "f0"} {
+			record := string(uploadKey("bkt", key, id))
+			if record <= last {
+				t.Errorf("%q comes after %q", last, record)
+			}
+			last = record
+		}
+	}
+}

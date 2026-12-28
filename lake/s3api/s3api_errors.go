@@ -40,6 +40,7 @@ var (
 	errMissingContentLength          = &s3Error{"MissingContentLength", "You must provide the Content-Length HTTP header.", http.StatusLengthRequired}
 	ErrNoSuchBucket                  = &s3Error{"NoSuchBucket", "The specified bucket does not exist.", http.StatusNotFound}
 	ErrNoSuchKey                     = &s3Error{"NoSuchKey", "The specified key does not exist.", http.StatusNotFound}
+	ErrNoSuchUpload                  = &s3Error{"NoSuchUpload", "The specified multipart upload does not exist. The upload ID might be invalid, or the multipart upload might have been aborted or completed.", http.StatusNotFound}
 	errNotImplemented                = &s3Error{"NotImplemented", "A header you provided implies functionality that is not implemented.", http.StatusNotImplemented}
 	errPreconditionFailed            = &s3Error{"PreconditionFailed", "At least one of the preconditions you specified did not hold.", http.StatusPreconditionFailed}
 	errRequestTimeout                = &s3Error{"RequestTimeout", "Your socket connection to the server was not read from or written to within the timeout period.", http.StatusBadRequest}
@@ -53,6 +54,9 @@ var (
 	errMalformedChunk   = &s3Error{"InvalidRequest", "The aws-chunked encoding of the body is not well-formed.", http.StatusBadRequest}
 	errMalformedTrailer = &s3Error{"MalformedTrailerError", "The request contained trailing data that was not well-formed or did not conform to our published schema.", http.StatusBadRequest}
 )
+
+// errInvalidPartNumber is not in the documentation of UploadPart.
+var errInvalidPartNumber = &s3Error{"InvalidArgument", "Part number must be an integer between 1 and 10000, inclusive", http.StatusBadRequest}
 
 func invalidRequest(message string) *s3Error {
 	return &s3Error{"InvalidRequest", message, http.StatusBadRequest}
@@ -107,14 +111,18 @@ func writeError(w http.ResponseWriter, r *s3Request, e *s3Error) {
 		w.WriteHeader(e.Status)
 		return
 	}
-	body, err := xml.Marshal(errorResponse{Code: e.Code, Message: e.Message, Resource: r.URL.Path, RequestID: r.ID})
+	writeDocument(w, e.Status, errorResponse{Code: e.Code, Message: e.Message, Resource: r.URL.Path, RequestID: r.ID})
+}
+
+// writeDocument sends an XML document. Its type describes the elements.
+func writeDocument(w http.ResponseWriter, status int, document any) {
+	body, err := xml.Marshal(document)
 	if err != nil {
-		w.WriteHeader(e.Status)
-		return
+		panic(err)
 	}
 	body = append([]byte(xml.Header), body...)
-	h.Set("Content-Type", "application/xml")
-	h.Set("Content-Length", strconv.Itoa(len(body)))
-	w.WriteHeader(e.Status)
+	w.Header().Set("Content-Type", "application/xml")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
 	w.Write(body)
 }

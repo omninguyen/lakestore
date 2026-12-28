@@ -85,31 +85,32 @@ func TestCreateBucket(t *testing.T) {
 		{"reserved prefix", "/xn--new", "", nil, errInvalidBucketName},
 		{"reserved suffix", "/new-s3alias", "", nil, errInvalidBucketName},
 	} {
-		store := memoryStore{}
+		store := newMemoryStore()
 		w := createBucket(t, &S3ApiServer{log: slog.New(slog.DiscardHandler), region: "hcm", metadata: store}, tt.uri, tt.body, tt.headers...)
 		checkCode(t, tt.name, w, tt.want)
 		if tt.want == nil && w.Header().Get("Location") != "/new" {
 			t.Errorf("%s: Location %q", tt.name, w.Header().Get("Location"))
 		}
-		if created := store["new"] != nil; created != (tt.want == nil) || len(store) > 1 {
-			t.Errorf("%s: buckets %v", tt.name, store)
+		if created := store.buckets["new"] != nil; created != (tt.want == nil) || len(store.buckets) > 1 {
+			t.Errorf("%s: buckets %v", tt.name, store.buckets)
 		}
 	}
 }
 
 func TestCreateExistingBucket(t *testing.T) {
 	for region, want := range map[string]*s3Error{"us-east-1": nil, "hcm": ErrBucketAlreadyOwnedByYou} {
-		store := memoryStore{"bkt": {"key": &ObjectMetadata{}}}
+		store := newMemoryStore()
+		store.buckets["bkt"] = map[string]*ObjectMetadata{"key": {}}
 		w := createBucket(t, &S3ApiServer{log: slog.New(slog.DiscardHandler), region: region, metadata: store}, "/bkt", "")
 		checkCode(t, region, w, want)
-		if store["bkt"]["key"] == nil {
+		if store.buckets["bkt"]["key"] == nil {
 			t.Errorf("%s: the bucket lost its objects", region)
 		}
 	}
 }
 
 func TestCreateBucketSDK(t *testing.T) {
-	store := memoryStore{}
+	store := newMemoryStore()
 	s3a := &S3ApiServer{log: slog.New(slog.DiscardHandler), iam: testIAM(t), region: "us-east-1", metadata: store}
 	srv := httptest.NewServer(s3a.newRouter())
 	defer srv.Close()
@@ -119,7 +120,7 @@ func TestCreateBucketSDK(t *testing.T) {
 		UsePathStyle: true,
 		Credentials:  credentials.NewStaticCredentialsProvider(testAccessKey, testSecretKey, ""),
 	})
-	if out, err := client.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: aws.String("new")}); err != nil || *out.Location != "/new" || store["new"] == nil {
+	if out, err := client.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: aws.String("new")}); err != nil || *out.Location != "/new" || store.buckets["new"] == nil {
 		t.Errorf("CreateBucket: %+v, %v", out, err)
 	}
 	_, err := client.CreateBucket(t.Context(), &s3.CreateBucketInput{
