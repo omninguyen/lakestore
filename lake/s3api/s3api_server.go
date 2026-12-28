@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -63,6 +64,12 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 	}
 	defer store.Close()
 	s3a := &S3ApiServer{log: log, iam: iam, region: opts.Region, metadata: store, volumes: newVolumeClient(opts.Master)}
+	// The store must stay open until the background work has stopped.
+	background, stop := context.WithCancel(context.WithoutCancel(ctx))
+	var wg sync.WaitGroup
+	wg.Go(func() { s3a.deleteGarbageRegularly(background) })
+	defer wg.Wait()
+	defer stop()
 	return serve(ctx, log, ln, s3a.newRouter())
 }
 

@@ -5,8 +5,10 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,7 +18,8 @@ import (
 	"github.com/omninguyen/lakestore/lake/s3api"
 )
 
-// NewObject returns metadata that uses every field.
+// NewObject returns metadata that uses every field. Its chunks differ from those
+// of an object with another ETag.
 func NewObject(etag string) *s3api.ObjectMetadata {
 	return &s3api.ObjectMetadata{
 		Size:         12,
@@ -25,7 +28,7 @@ func NewObject(etag string) *s3api.ObjectMetadata {
 		Headers:      map[string]string{"Content-Type": "text/plain"},
 		UserMetadata: map[string]string{"owner": "ảnh"},
 		Checksum:     &s3api.Checksum{Algorithm: "CRC32", Value: "AAAAAA=="},
-		Chunks:       []s3api.Chunk{{FileID: "3,01637037d6", Size: 8}, {FileID: "4,01637037d7", Size: 4}},
+		Chunks:       []s3api.Chunk{{FileID: "3," + etag, Size: 8}, {FileID: "4," + etag, Size: 4}},
 	}
 }
 
@@ -64,8 +67,10 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 	for i := range large.Chunks {
 		large.Chunks[i] = s3api.Chunk{FileID: fmt.Sprintf("%d,01637037d6", i), Size: 8 << 20}
 	}
-	if err := s.PutObject(ctx, "bkt", "large", large, nil); err != nil {
-		t.Fatal(err)
+	for range 2 { // the second time, the store has to write as much garbage
+		if err := s.PutObject(ctx, "bkt", "large", large, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	check := func(t *testing.T, s s3api.MetadataStore) {
@@ -229,6 +234,9 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 	t.Run("ConcurrentCompletion", func(t *testing.T) { testConcurrentCompletion(t, s) })
 	t.Run("WriteDuringCompletion", func(t *testing.T) { testWriteDuringCompletion(t, s) })
 	t.Run("ConcurrentParts", func(t *testing.T) { testConcurrentParts(t, s) })
+	t.Run("Garbage", func(t *testing.T) { testGarbage(t, s) })
+	t.Run("GarbageOfUpload", func(t *testing.T) { testGarbageOfUpload(t, s) })
+	t.Run("GarbageOfRaces", func(t *testing.T) { testGarbageOfRaces(t, s) })
 
 	t.Run("CreateExisting", func(t *testing.T) {
 		if err := s.CreateBucket(ctx, "bkt"); !errors.Is(err, s3api.ErrBucketAlreadyOwnedByYou) {
@@ -238,14 +246,20 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 	})
 
 	t.Run("Reopen", func(t *testing.T) {
+		checkGarbage(t, s)
+		if err := s.PutObject(ctx, "bkt", keys[0], NewObject("0"), nil); err != nil {
+			t.Fatal(err)
+		}
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
 		}
 		s := open(t)
 		check(t, s)
-		if parts, err := s.AbortUpload(ctx, "bkt", "k", uploadID(0)); err != nil || !reflect.DeepEqual(parts, []*s3api.PartMetadata{newPart(7, "kept")}) {
-			t.Errorf("AbortUpload of an older upload: %v, %v", parts, err)
+		checkGarbage(t, s, "0")
+		if err := s.AbortUpload(ctx, "bkt", "k", uploadID(0)); err != nil {
+			t.Errorf("AbortUpload of an older upload: %v", err)
 		}
+		checkGarbage(t, s, "kept")
 		if err := s.Close(); err != nil {
 			t.Error(err)
 		}
@@ -297,9 +311,9 @@ func testUpload(t *testing.T, s s3api.MetadataStore) {
 	missing := func(name string, want error, bucket, key, uploadID string) {
 		t.Helper()
 		_, getErr := s.GetUpload(ctx, bucket, key, uploadID)
-		_, putErr := s.PutPart(ctx, bucket, key, uploadID, newPart(1, "x"))
+		putErr := s.PutPart(ctx, bucket, key, uploadID, newPart(1, "x"))
 		_, listErr := s.ListParts(ctx, bucket, key, uploadID, 0, 1)
-		_, abortErr := s.AbortUpload(ctx, bucket, key, uploadID)
+		abortErr := s.AbortUpload(ctx, bucket, key, uploadID)
 		for _, err := range []error{getErr, putErr, listErr, abortErr} {
 			if !errors.Is(err, want) {
 				t.Errorf("%s: %v, want %v", name, err, want)
@@ -311,20 +325,22 @@ func testUpload(t *testing.T, s s3api.MetadataStore) {
 	missing("upload in another bucket", s3api.ErrNoSuchUpload, "bkt2", "k", uploadID(1))
 	missing("missing bucket", s3api.ErrNoSuchBucket, "other", "k", uploadID(1))
 
-	put := func(upload, number int, etag string, want *s3api.PartMetadata) {
+	put := func(upload, number int, etag string) {
 		t.Helper()
-		if got, err := s.PutPart(ctx, "bkt", keys[upload], uploadID(upload), newPart(number, etag)); err != nil || !reflect.DeepEqual(got, want) {
-			t.Errorf("PutPart(%d) replaced %v, %v; want %v", number, got, err, want)
+		if err := s.PutPart(ctx, "bkt", keys[upload], uploadID(upload), newPart(number, etag)); err != nil {
+			t.Errorf("PutPart(%d): %v", number, err)
 		}
 	}
-	put(0, 7, "kept", nil)
+	checkGarbage(t, s)
+	put(0, 7, "kept")
 	for _, number := range []int{10000, 2, 1, 10} {
-		put(1, number, "old", nil)
+		put(1, number, fmt.Sprint(number))
 	}
-	put(1, 2, "new", newPart(2, "old"))
-	put(1, 2, "newer", newPart(2, "new"))
+	put(1, 2, "new")
+	put(1, 2, "newer")
+	checkGarbage(t, s, "2", "new")
 
-	want := []*s3api.PartMetadata{newPart(1, "old"), newPart(2, "newer"), newPart(10, "old"), newPart(10000, "old")}
+	want := []*s3api.PartMetadata{newPart(1, "1"), newPart(2, "newer"), newPart(10, "10"), newPart(10000, "10000")}
 	for _, tt := range []struct {
 		after, limit int
 		want         []*s3api.PartMetadata
@@ -333,9 +349,10 @@ func testUpload(t *testing.T, s s3api.MetadataStore) {
 			t.Errorf("ListParts after %d, limit %d = %v, %v", tt.after, tt.limit, got, err)
 		}
 	}
-	if got, err := s.AbortUpload(ctx, "bkt", "k", uploadID(1)); err != nil || !reflect.DeepEqual(got, want) {
-		t.Errorf("AbortUpload = %v, %v", got, err)
+	if err := s.AbortUpload(ctx, "bkt", "k", uploadID(1)); err != nil {
+		t.Errorf("AbortUpload: %v", err)
 	}
+	checkGarbage(t, s, "1", "newer", "10", "10000")
 	missing("aborted upload", s3api.ErrNoSuchUpload, "bkt", "k", uploadID(1))
 	for i, key := range keys {
 		if _, err := s.GetUpload(ctx, "bkt", key, uploadID(i)); i != 1 && err != nil {
@@ -347,39 +364,33 @@ func testUpload(t *testing.T, s s3api.MetadataStore) {
 	}
 }
 
-// Every part must come back exactly once: when it is replaced, when the upload
-// ends, or because it was refused. Otherwise its data would never be deleted.
+// Every part must become garbage exactly once, whether it is replaced, left when
+// the upload ends, or refused. Otherwise its data would never be deleted.
 func testConcurrentParts(t *testing.T, s s3api.MetadataStore) {
 	ctx := t.Context()
+	checkGarbage(t, s)
 	for round := range 5 {
 		id := uploadID(100 + round)
 		if err := s.CreateUpload(ctx, "bkt2", "parts", id, newUpload("")); err != nil {
 			t.Fatal(err)
 		}
-		var mu sync.Mutex
-		returned := make(map[string]int)
-		add := func(parts ...*s3api.PartMetadata) {
-			mu.Lock()
-			defer mu.Unlock()
-			for _, part := range parts {
-				returned[part.ETag]++
-			}
-		}
 		const writers, writes = 8, 10
 		started := make(chan struct{}, writers*writes)
+		var written []string
 		var wg sync.WaitGroup
 		for i := range writers {
+			for j := range writes {
+				written = append(written, fmt.Sprintf("%d-%d", i, j))
+			}
 			wg.Go(func() {
 				for j := range writes {
 					part := newPart(1+j%2, fmt.Sprintf("%d-%d", i, j))
-					replaced, err := s.PutPart(ctx, "bkt2", "parts", id, part)
-					switch {
-					case errors.Is(err, s3api.ErrNoSuchUpload):
-						add(part)
-					case err != nil:
+					err := s.PutPart(ctx, "bkt2", "parts", id, part)
+					if errors.Is(err, s3api.ErrNoSuchUpload) {
+						err = s.AddGarbage(ctx, s3api.NewGarbage(part.Chunks))
+					}
+					if err != nil {
 						t.Errorf("PutPart: %v", err)
-					case replaced != nil:
-						add(replaced)
 					}
 					started <- struct{}{}
 				}
@@ -388,21 +399,259 @@ func testConcurrentParts(t *testing.T, s s3api.MetadataStore) {
 		for range writers * writes / 2 {
 			<-started
 		}
-		parts, err := s.AbortUpload(ctx, "bkt2", "parts", id)
-		if err != nil {
+		if err := s.AbortUpload(ctx, "bkt2", "parts", id); err != nil {
 			t.Errorf("AbortUpload: %v", err)
 		}
-		add(parts...)
 		wg.Wait()
-		if len(returned) != writers*writes {
-			t.Errorf("%d of %d parts came back", len(returned), writers*writes)
+		checkGarbage(t, s, written...)
+	}
+}
+
+// checkGarbage deletes all garbage, which must be the data of the objects and
+// parts with these ETags. Without any, it only makes room for the next check.
+func checkGarbage(t *testing.T, s s3api.MetadataStore, etags ...string) {
+	t.Helper()
+	ctx := t.Context()
+	got := make(map[string]int)
+	due := time.Now().Add(24 * time.Hour)
+	for last := ""; ; {
+		list, err := s.ListGarbage(ctx, due, last, 7)
+		if err != nil {
+			t.Fatalf("ListGarbage: %v", err)
 		}
-		for etag, times := range returned {
-			if times != 1 {
-				t.Errorf("part %s came back %d times", etag, times)
+		if len(list) == 0 {
+			break
+		}
+		last = list[len(list)-1].ID
+		for _, garbage := range list {
+			for _, chunk := range garbage.Chunks {
+				got[chunk.FileID]++
+			}
+			garbage.Chunks = nil
+		}
+		if err := s.UpdateGarbage(ctx, list); err != nil {
+			t.Fatalf("UpdateGarbage: %v", err)
+		}
+	}
+	if list, err := s.ListGarbage(ctx, due, "", 7); err != nil || len(list) != 0 {
+		t.Errorf("garbage after it was deleted: %v, %v", list, err)
+	}
+	if len(etags) == 0 {
+		return
+	}
+	want := make(map[string]int)
+	for _, etag := range etags {
+		for _, chunk := range NewObject(etag).Chunks {
+			want[chunk.FileID] = 1
+		}
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("garbage is %v, want %v", got, want)
+	}
+}
+
+func testGarbage(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	checkGarbage(t, s)
+	put := func(etag string, check func(*s3api.ObjectMetadata) error) {
+		t.Helper()
+		if err := s.PutObject(ctx, "bkt2", "garbage", NewObject(etag), check); err != nil && check == nil {
+			t.Fatal(err)
+		}
+	}
+	put("a", nil)
+	put("b", func(*s3api.ObjectMetadata) error { return errors.New("refused") })
+	if list, err := s.ListGarbage(ctx, time.Now().Add(24*time.Hour), "", 7); err != nil || len(list) != 0 {
+		t.Errorf("garbage before anything was replaced: %v, %v", list, err)
+	}
+	before := time.Now()
+	put("b", nil)
+	put("c", func(*s3api.ObjectMetadata) error { return nil })
+	if list, err := s.ListGarbage(ctx, before, "", 7); err != nil || len(list) != 0 {
+		t.Errorf("garbage is due at once: %v, %v", list, err)
+	}
+	checkGarbage(t, s, "a", "b")
+
+	// Each of these has two chunks.
+	start := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	for i, etag := range []string{"0", "1", "2", "3", "4"} {
+		if err := s.AddGarbage(ctx, &s3api.Garbage{Due: start.Add(time.Duration(i) * time.Second), Chunks: NewObject(etag).Chunks}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, err := s.ListGarbage(ctx, start.Add(time.Hour), "", 100)
+	if err != nil || len(all) != 5 {
+		t.Fatalf("ListGarbage: %v, %v", all, err)
+	}
+	slices.SortFunc(all, func(a, b *s3api.Garbage) int { return a.Due.Compare(b.Due) })
+	for i, garbage := range all {
+		if garbage.ID == "" || !garbage.Due.Equal(start.Add(time.Duration(i)*time.Second)) || garbage.Attempts != 0 || !reflect.DeepEqual(garbage.Chunks, NewObject(fmt.Sprint(i)).Chunks) {
+			t.Errorf("garbage %d: %+v", i, garbage)
+		}
+	}
+	for _, tt := range []struct {
+		due         time.Duration
+		limit, want int
+	}{{-time.Millisecond, 100, 0}, {0, 100, 1}, {time.Second, 100, 2}, {time.Hour, 1, 1}, {time.Hour, 4, 2}} {
+		if list, err := s.ListGarbage(ctx, start.Add(tt.due), "", tt.limit); err != nil || len(list) != tt.want {
+			t.Errorf("due after %v, limit %d: %v, %v; want %d", tt.due, tt.limit, list, err, tt.want)
+		}
+	}
+
+	// One is deleted, another one in part.
+	later := &s3api.Garbage{ID: all[1].ID, Due: start.Add(time.Minute), Attempts: 3, Chunks: all[1].Chunks[1:]}
+	for range 2 { // the second time, both are gone
+		if err := s.UpdateGarbage(ctx, []*s3api.Garbage{{ID: all[0].ID}, later}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if list, err := s.ListGarbage(ctx, start.Add(30*time.Second), "", 100); err != nil || len(list) != 3 {
+		t.Errorf("garbage after an update: %v, %v", list, err)
+	}
+	list, err := s.ListGarbage(ctx, start.Add(time.Hour), "", 100)
+	if err != nil || len(list) != 4 {
+		t.Fatalf("garbage after an update: %v, %v", list, err)
+	}
+	slices.SortFunc(list, func(a, b *s3api.Garbage) int { return a.Due.Compare(b.Due) })
+	if got := list[3]; got.ID == later.ID || !got.Due.Equal(later.Due) || got.Attempts != 3 || !reflect.DeepEqual(got.Chunks, later.Chunks) {
+		t.Errorf("updated garbage: %+v", got)
+	}
+	if err := s.UpdateGarbage(ctx, nil); err != nil {
+		t.Errorf("UpdateGarbage of nothing: %v", err)
+	}
+	checkGarbage(t, s)
+}
+
+// The parts that an upload leaves may be listed and deleted in several steps.
+func testGarbageOfUpload(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	checkGarbage(t, s)
+	var etags []string
+	for i, end := range []func(id string) error{
+		func(id string) error { return s.AbortUpload(ctx, "bkt2", "left", id) },
+		func(id string) error {
+			return s.CompleteUpload(ctx, "bkt2", "left", id, func(parts []*s3api.PartMetadata, _ *s3api.ObjectMetadata) (*s3api.ObjectMetadata, error) {
+				object := NewObject("used")
+				object.Chunks = slices.Concat(parts[0].Chunks, parts[2].Chunks)
+				return object, nil
+			})
+		},
+	} {
+		id := uploadID(500 + i)
+		if err := s.CreateUpload(ctx, "bkt2", "left", id, newUpload("")); err != nil {
+			t.Fatal(err)
+		}
+		for number := range 6 {
+			part := newPart(number+1, fmt.Sprintf("%d.%d", i, number+1))
+			if number == 4 {
+				part.Size, part.Chunks = 0, nil
+			} else if i == 0 || number != 0 && number != 2 {
+				etags = append(etags, part.ETag)
+			}
+			if err := s.PutPart(ctx, "bkt2", "left", id, part); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := end(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	due := time.Now().Add(24 * time.Hour)
+	seen, err := s.ListGarbage(ctx, due, "", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for limit := range 20 {
+		var got []*s3api.Garbage
+		for last := ""; ; last = got[len(got)-1].ID {
+			list, err := s.ListGarbage(ctx, due, last, limit+1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(list) == 0 {
+				break
+			}
+			if got = append(got, list...); len(got) > len(seen) {
+				break
+			}
+		}
+		if !reflect.DeepEqual(got, seen) {
+			t.Errorf("garbage in steps of %d: %v, want %v", limit+1, got, seen)
+		}
+	}
+
+	// If only what comes last is deleted, the rest must stay.
+	var deleted, kept []string
+	for i, garbage := range slices.Backward(seen) {
+		if len(garbage.Chunks) == 0 || i%2 == 1 {
+			for _, chunk := range garbage.Chunks {
+				deleted = append(deleted, chunk.FileID)
+			}
+			if err := s.UpdateGarbage(ctx, []*s3api.Garbage{{ID: garbage.ID}}); err != nil {
+				t.Fatal(err)
 			}
 		}
 	}
+	for _, etag := range etags {
+		if !slices.Contains(deleted, "3,"+etag) {
+			kept = append(kept, etag)
+		}
+	}
+	if len(deleted) == 0 || len(kept) == 0 {
+		t.Fatalf("deleted %v, kept %v", deleted, kept)
+	}
+	checkGarbage(t, s, kept...)
+}
+
+// All that was written to a key must become garbage exactly once, but for the
+// object that is there in the end.
+func testGarbageOfRaces(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	checkGarbage(t, s)
+	if err := s.PutObject(ctx, "bkt2", "busy", NewObject("first"), nil); err != nil {
+		t.Fatal(err)
+	}
+	written := []string{"first"}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		id := uploadID(600 + i)
+		if err := s.CreateUpload(ctx, "bkt2", "busy", id, newUpload("")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutPart(ctx, "bkt2", "busy", id, newPart(1, fmt.Sprint("part", i))); err != nil {
+			t.Fatal(err)
+		}
+		written = append(written, fmt.Sprint("part", i))
+		for j := range 10 {
+			written = append(written, fmt.Sprintf("%d-%d", i, j))
+		}
+		wg.Go(func() {
+			for j := range 10 {
+				check := func(*s3api.ObjectMetadata) error { return nil }
+				if j%2 == 0 {
+					check = nil
+				}
+				if err := s.PutObject(ctx, "bkt2", "busy", NewObject(fmt.Sprintf("%d-%d", i, j)), check); err != nil {
+					t.Errorf("PutObject: %v", err)
+				}
+				if j == 5 {
+					err := s.CompleteUpload(ctx, "bkt2", "busy", id, func(parts []*s3api.PartMetadata, _ *s3api.ObjectMetadata) (*s3api.ObjectMetadata, error) {
+						return NewObject(parts[0].ETag), nil
+					})
+					if err != nil {
+						t.Errorf("CompleteUpload: %v", err)
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	current, err := s.GetObject(ctx, "bkt2", "busy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkGarbage(t, s, slices.DeleteFunc(written, func(etag string) bool { return etag == current.ETag })...)
 }
 
 func testCompleteUpload(t *testing.T, s s3api.MetadataStore) {
@@ -412,7 +661,7 @@ func testCompleteUpload(t *testing.T, s s3api.MetadataStore) {
 		t.Fatal(err)
 	}
 	for _, number := range []int{3, 1, 20} {
-		if _, err := s.PutPart(ctx, "bkt2", "done", id, newPart(number, "part")); err != nil {
+		if err := s.PutPart(ctx, "bkt2", "done", id, newPart(number, "part")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -457,20 +706,13 @@ func testCompleteUpload(t *testing.T, s s3api.MetadataStore) {
 	if _, err := s.GetUpload(ctx, "bkt2", "done", id); !errors.Is(err, s3api.ErrNoSuchUpload) {
 		t.Errorf("GetUpload after CompleteUpload: %v", err)
 	}
-	if _, err := s.PutPart(ctx, "bkt2", "done", id, newPart(1, "late")); !errors.Is(err, s3api.ErrNoSuchUpload) {
+	if err := s.PutPart(ctx, "bkt2", "done", id, newPart(1, "late")); !errors.Is(err, s3api.ErrNoSuchUpload) {
 		t.Errorf("PutPart after CompleteUpload: %v", err)
-	}
-	// The parts must be gone too, and not come back with the ID.
-	if err := s.CreateUpload(ctx, "bkt2", "done", id, newUpload("")); err != nil {
-		t.Fatal(err)
-	}
-	if parts, err := s.AbortUpload(ctx, "bkt2", "done", id); err != nil || len(parts) != 0 {
-		t.Errorf("CompleteUpload left the parts %v, %v", parts, err)
 	}
 }
 
-// Of all that ends an upload, only one may succeed, and it must have all parts
-// that were accepted.
+// Of all that ends an upload, only one may succeed. No part may be accepted after
+// that.
 func testConcurrentCompletion(t *testing.T, s s3api.MetadataStore) {
 	ctx := t.Context()
 	for round := range 10 {
@@ -479,47 +721,43 @@ func testConcurrentCompletion(t *testing.T, s s3api.MetadataStore) {
 			t.Fatal(err)
 		}
 		var mu sync.Mutex
-		accepted, seen, ended := 0, 0, 0
+		var accepted []string // ETags
+		ended := 0
+		checkGarbage(t, s)
 		var wg sync.WaitGroup
 		for i := range 8 {
 			wg.Go(func() {
-				if _, err := s.PutPart(ctx, "bkt2", key, id, newPart(i+1, "part")); err == nil {
+				if err := s.PutPart(ctx, "bkt2", key, id, newPart(i+1, fmt.Sprint(i))); err == nil {
 					mu.Lock()
-					accepted++
+					accepted = append(accepted, fmt.Sprint(i))
 					mu.Unlock()
 				} else if !errors.Is(err, s3api.ErrNoSuchUpload) {
 					t.Errorf("PutPart: %v", err)
 				}
 			})
 		}
-		end := func(parts int, err error) {
+		end := func(err error) {
 			mu.Lock()
 			defer mu.Unlock()
 			if err == nil {
 				ended++
-				seen = parts
 			} else if !errors.Is(err, s3api.ErrNoSuchUpload) {
 				t.Errorf("end of the upload: %v", err)
 			}
 		}
 		for range 3 {
 			wg.Go(func() {
-				parts := 0
-				err := s.CompleteUpload(ctx, "bkt2", key, id, func(got []*s3api.PartMetadata, _ *s3api.ObjectMetadata) (*s3api.ObjectMetadata, error) {
-					parts = len(got)
+				end(s.CompleteUpload(ctx, "bkt2", key, id, func([]*s3api.PartMetadata, *s3api.ObjectMetadata) (*s3api.ObjectMetadata, error) {
 					return NewObject("done"), nil
-				})
-				end(parts, err)
+				}))
 			})
-			wg.Go(func() {
-				parts, err := s.AbortUpload(ctx, "bkt2", key, id)
-				end(len(parts), err)
-			})
+			wg.Go(func() { end(s.AbortUpload(ctx, "bkt2", key, id)) })
 		}
 		wg.Wait()
-		if ended != 1 || seen != accepted {
-			t.Errorf("the upload ended %d times, with %d of %d parts", ended, seen, accepted)
+		if ended != 1 {
+			t.Errorf("the upload ended %d times", ended)
 		}
+		checkGarbage(t, s, accepted...)
 	}
 }
 
@@ -531,7 +769,7 @@ func testWriteDuringCompletion(t *testing.T, s s3api.MetadataStore) {
 		if err := s.CreateUpload(ctx, "bkt2", key, id, newUpload("")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.PutPart(ctx, "bkt2", key, id, newPart(1, "part")); err != nil {
+		if err := s.PutPart(ctx, "bkt2", key, id, newPart(1, "part")); err != nil {
 			t.Fatal(err)
 		}
 		done := make(chan struct{})
@@ -557,7 +795,7 @@ func testWriteDuringCompletion(t *testing.T, s s3api.MetadataStore) {
 
 	var putErr error
 	id := uploadID(400)
-	parts, _, err := complete("during1", id, NewObject("done"), func() { _, putErr = s.PutPart(ctx, "bkt2", "during1", id, newPart(2, "part")) })
+	parts, _, err := complete("during1", id, NewObject("done"), func() { putErr = s.PutPart(ctx, "bkt2", "during1", id, newPart(2, "part")) })
 	if err != nil || (putErr == nil) != (parts == 2) || putErr != nil && !errors.Is(putErr, s3api.ErrNoSuchUpload) {
 		t.Errorf("PutPart: %v, CompleteUpload: %v with %d parts", putErr, err, parts)
 	}
