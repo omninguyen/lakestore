@@ -178,13 +178,15 @@ func (s3a *S3ApiServer) discardChunks(r *s3Request, chunks []Chunk) {
 	}
 }
 
-func checkPutHeaders(h http.Header) error {
+// checkPutHeaders refuses headers of a write that are not known. Some may be
+// known only for this operation.
+func checkPutHeaders(h http.Header, known ...string) error {
 	for name := range h {
 		if strings.HasPrefix(name, "X-Amz-Grant-") {
 			return errAccessControlListNotSupported
 		}
 		if strings.HasPrefix(name, "X-Amz-") && !strings.HasPrefix(name, "X-Amz-Meta-") &&
-			!strings.HasPrefix(name, "X-Amz-Checksum-") && !slices.Contains(knownPutHeaders, name) {
+			!strings.HasPrefix(name, "X-Amz-Checksum-") && !slices.Contains(knownPutHeaders, name) && !slices.Contains(known, name) {
 			return errNotImplemented
 		}
 	}

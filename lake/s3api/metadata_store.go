@@ -49,6 +49,18 @@ type MetadataStore interface {
 	// After an error other than those of GetUpload, the part may have been
 	// written.
 	PutPart(ctx context.Context, bucket, key, uploadID string, part *PartMetadata) (replaced *PartMetadata, err error)
+	// CompleteUpload removes an upload and all its parts, and adds the object
+	// that complete returns, or replaces the one with the same key. It does all
+	// of it or nothing.
+	//
+	// complete gets the parts in the order of their numbers, and the current
+	// object, or nil if there is none. An error from it is returned instead of
+	// writing. No other write to the upload or the key may come in between. A
+	// store may call complete more than once.
+	//
+	// After an error other than those of GetUpload and from complete, the
+	// object may have been written.
+	CompleteUpload(ctx context.Context, bucket, key, uploadID string, complete func(parts []*PartMetadata, current *ObjectMetadata) (*ObjectMetadata, error)) error
 	// AbortUpload removes an upload and all its parts, and returns the parts.
 	AbortUpload(ctx context.Context, bucket, key, uploadID string) ([]*PartMetadata, error)
 	Close() error
@@ -63,8 +75,13 @@ type ObjectMetadata struct {
 	Headers      map[string]string `json:"headers,omitempty"`      // such as Content-Type
 	UserMetadata map[string]string `json:"userMetadata,omitempty"` // names without x-amz-meta-
 	Checksum     *Checksum         `json:"checksum,omitempty"`
-	Chunks       []Chunk           `json:"chunks,omitempty"` // in the order of the data
+	Chunks       []Chunk           `json:"chunks,omitempty"`   // in the order of the data
+	UploadID     string            `json:"uploadId,omitempty"` // if it was uploaded in parts
 }
+
+// maxObjectChunks keeps the metadata of an object below 5 MB, because databases
+// limit the size of a record. For chunks of 8 MB, that is an object of 512 GB.
+const maxObjectChunks = 1 << 16
 
 // UploadMetadata is what the gateway knows about a multipart upload, stored as
 // JSON too.
@@ -178,6 +195,16 @@ func (s checkedStore) PutPart(ctx context.Context, bucket, key, uploadID string,
 		return nil, err
 	}
 	return s.MetadataStore.PutPart(ctx, bucket, key, uploadID, part)
+}
+
+func (s checkedStore) CompleteUpload(ctx context.Context, bucket, key, uploadID string, complete func([]*PartMetadata, *ObjectMetadata) (*ObjectMetadata, error)) error {
+	return s.MetadataStore.CompleteUpload(ctx, bucket, key, uploadID, func(parts []*PartMetadata, current *ObjectMetadata) (*ObjectMetadata, error) {
+		object, err := complete(parts, current)
+		if err == nil {
+			err = checkChunks(object.Chunks, object.Size)
+		}
+		return object, err
+	})
 }
 
 func checkChunks(chunks []Chunk, want int64) error {

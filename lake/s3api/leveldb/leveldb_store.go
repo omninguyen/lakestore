@@ -195,6 +195,33 @@ func (s *store) PutPart(ctx context.Context, bucket, key, uploadID string, part 
 	return replaced, nil
 }
 
+func (s *store) CompleteUpload(ctx context.Context, bucket, key, uploadID string, complete func([]*s3api.PartMetadata, *s3api.ObjectMetadata) (*s3api.ObjectMetadata, error)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.GetUpload(ctx, bucket, key, uploadID); err != nil {
+		return err
+	}
+	parts, err := s.listParts(uploadID)
+	if err != nil {
+		return err
+	}
+	current, err := s.GetObject(ctx, bucket, key)
+	if err != nil && err != s3api.ErrNoSuchKey {
+		return err
+	}
+	object, err := complete(parts, current)
+	if err != nil {
+		return err
+	}
+	value, err := json.Marshal(object)
+	if err != nil {
+		return err
+	}
+	batch := endUpload(bucket, key, uploadID, parts)
+	batch.Put(objectKey(bucket, key), value)
+	return s.db.Write(batch, durable)
+}
+
 func (s *store) AbortUpload(ctx context.Context, bucket, key, uploadID string) ([]*s3api.PartMetadata, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

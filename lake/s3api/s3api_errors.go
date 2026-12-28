@@ -24,6 +24,7 @@ var (
 	errBadDigest                     = &s3Error{"BadDigest", "The Content-MD5 you specified did not match what we received.", http.StatusBadRequest}
 	ErrBucketAlreadyOwnedByYou       = &s3Error{"BucketAlreadyOwnedByYou", "The bucket you tried to create already exists, and you own it.", http.StatusConflict}
 	errContentSHA256Mismatch         = &s3Error{"XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.", http.StatusBadRequest}
+	errEntityTooSmall                = &s3Error{"EntityTooSmall", "Your proposed upload is smaller than the minimum allowed object size. Each part must be at least 5 MB in size, except the last part.", http.StatusBadRequest}
 	errEntityTooLarge                = &s3Error{"EntityTooLarge", "Your proposed upload exceeds the maximum allowed object size.", http.StatusBadRequest}
 	errIncompleteBody                = &s3Error{"IncompleteBody", "You did not provide the number of bytes specified by the Content-Length HTTP header.", http.StatusBadRequest}
 	errInternalError                 = &s3Error{"InternalError", "We encountered an internal error. Please try again.", http.StatusInternalServerError}
@@ -32,6 +33,8 @@ var (
 	errInvalidContentSHA256          = &s3Error{"InvalidArgument", "x-amz-content-sha256 must be UNSIGNED-PAYLOAD or a valid sha256 value.", http.StatusBadRequest}
 	errInvalidDigest                 = &s3Error{"InvalidDigest", "The Content-MD5 you specified is not valid.", http.StatusBadRequest}
 	errInvalidLocationConstraint     = &s3Error{"InvalidLocationConstraint", "The specified location constraint is not valid.", http.StatusBadRequest}
+	errInvalidPart                   = &s3Error{"InvalidPart", "One or more of the specified parts could not be found. The part might not have been uploaded, or the specified entity tag might not have matched the part's entity tag.", http.StatusBadRequest}
+	errInvalidPartOrder              = &s3Error{"InvalidPartOrder", "The list of parts was not in ascending order. The parts list must be specified in order by part number.", http.StatusBadRequest}
 	errInvalidRange                  = &s3Error{"InvalidRange", "The requested range cannot be satisfied.", http.StatusRequestedRangeNotSatisfiable}
 	errInvalidStorageClass           = &s3Error{"InvalidStorageClass", "The storage class you specified is not valid.", http.StatusBadRequest}
 	errKeyTooLong                    = &s3Error{"KeyTooLongError", "Your key is too long.", http.StatusBadRequest}
