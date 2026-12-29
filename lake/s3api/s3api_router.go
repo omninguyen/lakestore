@@ -25,6 +25,7 @@ const (
 	opDeleteObjects           operation = "DeleteObjects"
 	opGetBucketLocation       operation = "GetBucketLocation"
 	opGetObject               operation = "GetObject"
+	opGetObjectTagging        operation = "GetObjectTagging"
 	opHeadBucket              operation = "HeadBucket"
 	opHeadObject              operation = "HeadObject"
 	opListBuckets             operation = "ListBuckets"
@@ -34,6 +35,7 @@ const (
 	opListParts               operation = "ListParts"
 	opPutObject               operation = "PutObject"
 	opUploadPart              operation = "UploadPart"
+	opUploadPartCopy          operation = "UploadPartCopy"
 )
 
 // s3Request is an HTTP request together with what the router found out about
@@ -56,7 +58,7 @@ type handlerFunc func(w http.ResponseWriter, r *s3Request) error
 
 // readObjectOtherQueries are the query parameters that make a GET or HEAD on an
 // object something other than reading its current content: a different operation
-// (GetObjectAcl, GetObjectTagging, ...), or a version of the object. They are
+// (GetObjectAcl, GetObjectRetention, ...), or a version of the object. They are
 // refused, because ignoring them would return the wrong data. Any other
 // parameter that is not known is ignored.
 var readObjectOtherQueries = []string{
@@ -65,7 +67,6 @@ var readObjectOtherQueries = []string{
 	"attributes",
 	"legal-hold",
 	"retention",
-	"tagging",
 	"torrent",
 	"versionId",
 }
@@ -160,7 +161,11 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 	}
 	bucket.Methods(http.MethodGet).Path(objectPath).Queries("uploadId", "").
 		Handler(s3a.handle(opListParts, s3a.ListPartsHandler))
-	bucket.Methods(http.MethodHead).Path(objectPath).Queries("uploadId", "").Handler(notImplemented)
+	bucket.Methods(http.MethodGet).Path(objectPath).Queries("tagging", "").
+		Handler(s3a.handle(opGetObjectTagging, s3a.GetObjectTaggingHandler))
+	for _, name := range []string{"uploadId", "tagging"} {
+		bucket.Methods(http.MethodHead).Path(objectPath).Queries(name, "").Handler(notImplemented)
+	}
 	bucket.Methods(http.MethodGet).Path(objectPath).Name(string(opGetObject)).
 		Handler(s3a.handle(opGetObject, s3a.GetObjectHandler))
 	bucket.Methods(http.MethodHead).Path(objectPath).Name(string(opHeadObject)).
@@ -187,8 +192,9 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 		bucket.Methods(http.MethodPost).Path(path).MatcherFunc(exactQueries("delete")).
 			Handler(s3a.handle(opDeleteObjects, s3a.DeleteObjectsHandler))
 	}
-	bucket.Methods(http.MethodPut).Path(objectPath).Headers("X-Amz-Copy-Source", "").MatcherFunc(exactQueries()).
-		Handler(s3a.handle(opCopyObject, s3a.CopyObjectHandler))
+	copies := bucket.Methods(http.MethodPut).Path(objectPath).Headers("X-Amz-Copy-Source", "").Subrouter()
+	copies.MatcherFunc(exactQueries()).Handler(s3a.handle(opCopyObject, s3a.CopyObjectHandler))
+	copies.MatcherFunc(exactQueries("partNumber", "uploadId")).Handler(s3a.handle(opUploadPartCopy, s3a.UploadPartCopyHandler))
 	for _, route := range []struct {
 		method  string
 		queries []string
