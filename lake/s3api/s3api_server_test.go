@@ -235,13 +235,17 @@ func TestAllRoutesAuthenticate(t *testing.T) {
 	}
 	arn := url.PathEscape(testTableBucketARN("lake"))
 	for _, method := range []string{"GET", "HEAD", "PUT", "POST", "DELETE", "OPTIONS", "PATCH"} {
-		for _, uri := range []string{"/", "/buckets", "/buckets/" + arn, "/buckets/x", "/namespaces/" + arn, "/namespaces/" + arn + "/n", "/tables/" + arn, "/tables/" + arn + "/n/t", "/tables/" + arn + "/n/t/rename", "/tables/" + arn + "/n/t/metadata-location", "/get-table", "/bkt/k"} {
+		for _, uri := range []string{"/", "/buckets", "/buckets/" + arn, "/buckets/x", "/namespaces/" + arn, "/namespaces/" + arn + "/n", "/tables/" + arn, "/tables/" + arn + "/n/t", "/tables/" + arn + "/n/t/rename", "/tables/" + arn + "/n/t/metadata-location", "/get-table", "/bkt/k", "/iceberg", "/iceberg/v1/config", "/iceberg/v1/" + arn + "/namespaces", "/iceberg/v1/" + arn + "/namespaces/n", "/iceberg/v1/" + arn + "/namespaces/n/tables", "/iceberg/v1/" + arn + "/namespaces/n/tables/t", "/iceberg/v1/" + arn + "/tables/rename"} {
 			r := httptest.NewRequest(method, uri, nil)
 			r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+testAccessKey+"/"+time.Now().UTC().Format("20060102")+"/us-east-1/s3tables/aws4_request, SignedHeaders=host;x-amz-date, Signature=0")
 			r.Header.Set("X-Amz-Date", time.Now().UTC().Format(iso8601Format))
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, r)
-			if w.Code != http.StatusForbidden || w.Header().Get("X-Amzn-Errortype") != "ForbiddenException" {
+			kind := w.Header().Get("X-Amzn-Errortype")
+			if strings.HasPrefix(uri, "/iceberg") && strings.Contains(w.Body.String(), `"type":"ForbiddenException"`) {
+				kind = "ForbiddenException"
+			}
+			if w.Code != http.StatusForbidden || kind != "ForbiddenException" {
 				t.Errorf("%s %s of S3 Tables with a wrong signature: status %d, %s", method, uri, w.Code, w.Body)
 			}
 		}

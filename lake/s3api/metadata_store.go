@@ -330,6 +330,7 @@ type NamespaceMetadata struct {
 	Name    string    `json:"-"` // set by the store
 	ID      string    `json:"id"`
 	Created time.Time `json:"created"`
+	Owner   string    `json:"owner,omitempty"` // whatever a client of Iceberg says
 }
 
 // TableMetadata is what the gateway knows about a table, stored as JSON too.

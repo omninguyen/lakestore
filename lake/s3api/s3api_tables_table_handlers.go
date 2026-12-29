@@ -227,8 +227,13 @@ func (s3a *S3ApiServer) RenameTableHandler(r *s3Request) (any, error) {
 	if err := checkTableNames(newNamespace, newName); err != nil {
 		return nil, err
 	}
-	return nil, s3a.metadata.UpdateTable(r.Context(), bucket, namespace, name, func(table *TableMetadata) error {
-		if err := table.checkVersion(request.VersionToken); err != nil {
+	return nil, s3a.renameTable(r, bucket, namespace, name, newNamespace, newName, request.VersionToken)
+}
+
+// renameTable renames a version of a table, or any if the token is empty.
+func (s3a *S3ApiServer) renameTable(r *s3Request, bucket, namespace, name, newNamespace, newName, versionToken string) error {
+	return s3a.metadata.UpdateTable(r.Context(), bucket, namespace, name, func(table *TableMetadata) error {
+		if err := table.checkVersion(versionToken); err != nil {
 			return err
 		}
 		if newNamespace == namespace && newName == name {

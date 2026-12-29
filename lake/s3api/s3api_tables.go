@@ -69,6 +69,7 @@ func (s3a *S3ApiServer) addTablesRoutes(router *mux.Router) {
 	} {
 		router.Methods(route.method).Path(route.path).Handler(s3a.handleTables(route.op, route.handler))
 	}
+	s3a.addIcebergRoutes(router.PathPrefix("/iceberg").Subrouter())
 }
 
 // tablesHandlerFunc handles a request of S3 Tables. The result is sent as JSON,
@@ -76,8 +77,16 @@ func (s3a *S3ApiServer) addTablesRoutes(router *mux.Router) {
 type tablesHandlerFunc func(r *s3Request) (any, error)
 
 func (s3a *S3ApiServer) handleTables(op operation, h tablesHandlerFunc) http.Handler {
+	return s3a.handleJSON(op, h, writeTablesError)
+}
+
+func (s3a *S3ApiServer) handleIceberg(op operation, h tablesHandlerFunc) http.Handler {
+	return s3a.handleJSON(op, h, writeIcebergError)
+}
+
+func (s3a *S3ApiServer) handleJSON(op operation, h tablesHandlerFunc, writeError func(http.ResponseWriter, *s3Error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		request := &s3Request{Request: r, ID: newRequestID(), Service: tablesService, Op: op}
+		request := &s3Request{Request: r, ID: newRequestID(), Service: tablesService, Op: op, writeError: writeError}
 		w.Header().Set("x-amzn-requestid", request.ID) // where clients of S3 do not look
 		s3a.serve(w, request, func(w http.ResponseWriter, r *s3Request) error {
 			result, err := h(r)
@@ -110,14 +119,15 @@ func (r *s3Request) readTablesBody(w http.ResponseWriter) error {
 	return err
 }
 
-// payloadHash returns what the signature has for the request body.
+// payloadHash returns what the signature has for the request body. Only S3 wants it
+// in a header.
 func (r *s3Request) payloadHash() string {
-	hash := r.Header.Get("X-Amz-Content-Sha256")
-	if hash == "" && r.Service == tablesService { // only S3 wants it in a header
-		sum := sha256.Sum256(r.body)
-		hash = hex.EncodeToString(sum[:])
+	header := r.Header.Get("X-Amz-Content-Sha256")
+	if r.Service == s3Service || header == unsignedPayload {
+		return header
 	}
-	return hash
+	sum := sha256.Sum256(r.body)
+	return hex.EncodeToString(sum[:])
 }
 
 // parseBody parses the JSON document in the request body. It refuses fields that

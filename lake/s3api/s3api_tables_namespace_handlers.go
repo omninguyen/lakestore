@@ -42,13 +42,11 @@ func (s3a *S3ApiServer) CreateNamespaceHandler(r *s3Request) (any, error) {
 	if err := r.parseBody(&request); err != nil {
 		return nil, err
 	}
-	if len(request.Namespace) != 1 {
-		return nil, badRequest("A namespace must have exactly one level.")
-	}
-	namespace := &NamespaceMetadata{Name: request.Namespace[0], ID: newUUID(), Created: time.Now().UTC()}
-	if err := checkNamespace(namespace.Name); err != nil {
+	name, err := newNamespaceName(request.Namespace)
+	if err != nil {
 		return nil, err
 	}
+	namespace := &NamespaceMetadata{Name: name, ID: newUUID(), Created: time.Now().UTC()}
 	if err := s3a.metadata.CreateNamespace(r.Context(), bucket, namespace); err != nil {
 		return nil, err
 	}
@@ -137,7 +135,18 @@ func (s3a *S3ApiServer) namespaceInPath(r *s3Request) (bucket, namespace string,
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-buckets-naming.html
 var tableNameFormat = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,254}$`)
 
-var errInvalidNamespace = badRequest("The specified namespace name is not valid.")
+var (
+	errInvalidNamespace = badRequest("The specified namespace name is not valid.")
+	errNamespaceLevels  = badRequest("A namespace must have exactly one level.")
+)
+
+// newNamespaceName returns the name of a new namespace with these levels.
+func newNamespaceName(levels []string) (string, error) {
+	if len(levels) != 1 {
+		return "", errNamespaceLevels
+	}
+	return levels[0], checkNamespace(levels[0])
+}
 
 // checkNamespace checks the name of a new namespace.
 func checkNamespace(name string) error {

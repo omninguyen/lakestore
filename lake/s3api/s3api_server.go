@@ -152,7 +152,7 @@ func (s3a *S3ApiServer) serve(w http.ResponseWriter, r *s3Request, h handlerFunc
 		switch {
 		case aborted:
 		case r.Service == tablesService:
-			writeTablesError(rw, apiErr)
+			r.writeError(rw, apiErr)
 		default:
 			writeError(rw, r, apiErr)
 		}

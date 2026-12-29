@@ -3,6 +3,7 @@ package s3api
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"hash"
@@ -24,7 +25,11 @@ func (r *s3Request) verifiedBody(w http.ResponseWriter) (io.Reader, error) {
 	if isStreaming(r.Header) {
 		return nil, errNotImplemented
 	}
-	sum, err := hex.DecodeString(want)
+	decode := hex.DecodeString
+	if r.Service == tablesService && len(want) == base64.StdEncoding.EncodedLen(sha256.Size) {
+		decode = base64.StdEncoding.DecodeString // as clients of Iceberg in Java send it
+	}
+	sum, err := decode(want)
 	if err != nil || len(sum) != sha256.Size {
 		return nil, errInvalidContentSHA256
 	}

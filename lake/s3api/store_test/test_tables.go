@@ -104,7 +104,7 @@ func testTableBuckets(t *testing.T, s s3api.MetadataStore) {
 }
 
 func newNamespace(name string) *s3api.NamespaceMetadata {
-	return &s3api.NamespaceMetadata{Name: name, ID: "id of " + name, Created: time.Date(2026, 1, 2, 3, 4, 5, 678, time.UTC)}
+	return &s3api.NamespaceMetadata{Name: name, ID: "id of " + name, Created: time.Date(2026, 1, 2, 3, 4, 5, 678, time.UTC), Owner: "alice"}
 }
 
 func testNamespaces(t *testing.T, s s3api.MetadataStore) {
