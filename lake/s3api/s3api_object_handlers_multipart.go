@@ -130,15 +130,7 @@ func (s3a *S3ApiServer) UploadPartHandler(w http.ResponseWriter, r *s3Request) e
 	if err := checkPutHeaders(r.Header); err != nil {
 		return err
 	}
-	number, err := r.partNumber()
-	if err != nil {
-		return err
-	}
-	uploadID, err := r.uploadID()
-	if err != nil {
-		return err
-	}
-	upload, err := s3a.metadata.GetUpload(r.Context(), r.Bucket, r.Key, uploadID)
+	number, uploadID, upload, err := s3a.uploadOfPart(r)
 	if err != nil {
 		return err
 	}
@@ -175,6 +167,19 @@ func (s3a *S3ApiServer) UploadPartHandler(w http.ResponseWriter, r *s3Request) e
 	w.Header().Set("x-amz-checksum-"+strings.ToLower(verified.Algorithm), verified.Value)
 	w.WriteHeader(http.StatusOK)
 	return nil
+}
+
+// uploadOfPart returns the part number in the query and the upload that the part
+// is for.
+func (s3a *S3ApiServer) uploadOfPart(r *s3Request) (number int, uploadID string, upload *UploadMetadata, err error) {
+	if number, err = r.partNumber(); err != nil {
+		return 0, "", nil, err
+	}
+	if uploadID, err = r.uploadID(); err != nil {
+		return 0, "", nil, err
+	}
+	upload, err = s3a.metadata.GetUpload(r.Context(), r.Bucket, r.Key, uploadID)
+	return number, uploadID, upload, err
 }
 
 // completeMultipartUpload is the body of a CompleteMultipartUpload request.

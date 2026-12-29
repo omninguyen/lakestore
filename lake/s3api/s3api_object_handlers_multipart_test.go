@@ -218,7 +218,7 @@ func TestUploadPartRefused(t *testing.T) {
 		{"unknown ID", "/bkt/new?partNumber=1&uploadId=" + newUploadID(testModified), "", "", "NoSuchUpload"},
 		{"another key", "/bkt/other?partNumber=1&" + query, "", "", "NoSuchUpload"},
 		{"another bucket", "/other/new?partNumber=1&" + query, "", "", "NoSuchBucket"},
-		{"copy", "/bkt/new?partNumber=1&" + query, "x-amz-copy-source", "/bkt/key", "NotImplemented"},
+		{"range of a copy", "/bkt/new?partNumber=1&" + query, "x-amz-copy-source-range", "bytes=0-1", "NotImplemented"},
 		{"wrong MD5", "/bkt/new?partNumber=1&" + query, "Content-MD5", "1B2M2Y8AsgTpgAmY7PhCfg==", "BadDigest"},
 	} {
 		headers := []string{tt.header, tt.value}

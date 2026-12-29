@@ -125,7 +125,9 @@ func TestRoute(t *testing.T) {
 		{"GET", "/bkt/key?attributes", errNotImplemented},
 		{"GET", "/bkt/key?legal-hold", errNotImplemented},
 		{"GET", "/bkt/key?retention", errNotImplemented},
-		{"GET", "/bkt/key?tagging", errNotImplemented},
+		{"GET", "/bkt/key?tagging&versionId=v", errNotImplemented},
+		{"HEAD", "/bkt/key?tagging", errNotImplemented},
+		{"PUT", "/bkt/key?tagging", errNotImplemented},
 		{"GET", "/bkt/key?torrent", errNotImplemented},
 		{"GET", "/bkt/key?versionId=v", errNotImplemented},
 
