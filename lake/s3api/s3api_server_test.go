@@ -235,7 +235,7 @@ func TestAllRoutesAuthenticate(t *testing.T) {
 	}
 	arn := url.PathEscape(testTableBucketARN("lake"))
 	for _, method := range []string{"GET", "HEAD", "PUT", "POST", "DELETE", "OPTIONS", "PATCH"} {
-		for _, uri := range []string{"/", "/buckets", "/buckets/" + arn, "/buckets/x", "/bkt/k"} {
+		for _, uri := range []string{"/", "/buckets", "/buckets/" + arn, "/buckets/x", "/namespaces/" + arn, "/namespaces/" + arn + "/n", "/tables/" + arn, "/tables/" + arn + "/n/t", "/get-table", "/bkt/k"} {
 			r := httptest.NewRequest(method, uri, nil)
 			r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+testAccessKey+"/"+time.Now().UTC().Format("20060102")+"/us-east-1/s3tables/aws4_request, SignedHeaders=host;x-amz-date, Signature=0")
 			r.Header.Set("X-Amz-Date", time.Now().UTC().Format(iso8601Format))

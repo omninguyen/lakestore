@@ -18,12 +18,15 @@ const (
 
 var garbageInterval = time.Minute
 
-// deleteGarbageRegularly deletes chunks that nothing refers to, until ctx is
-// cancelled.
+// deleteGarbageRegularly deletes chunks that nothing refers to, and before that
+// makes garbage of deleted tables, until ctx is cancelled.
 func (s3a *S3ApiServer) deleteGarbageRegularly(ctx context.Context) {
 	ticker := time.NewTicker(garbageInterval)
 	defer ticker.Stop()
 	for {
+		if err := s3a.metadata.DiscardDeletedTables(ctx); err != nil && ctx.Err() == nil {
+			s3a.log.Warn("the files of deleted tables could not be discarded yet", "error", err)
+		}
 		s3a.deleteGarbage(ctx, time.Now())
 		select {
 		case <-ticker.C:

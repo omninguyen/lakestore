@@ -10,7 +10,7 @@ import (
 
 const (
 	tablesOwnerType = "customer" // "aws" is for table buckets that AWS services create
-	maxListedTables = 1000       // and as many table buckets or namespaces
+	maxListedTables = 1000       // or table buckets, or namespaces
 )
 
 // tableBucketSummary is what GetTableBucket and ListTableBuckets say.

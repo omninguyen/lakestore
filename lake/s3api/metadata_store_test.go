@@ -27,6 +27,8 @@ type memoryStore struct {
 
 	tableBuckets map[string]*TableBucketMetadata
 	namespaces   map[string]map[string]*NamespaceMetadata // by table bucket and name
+	tables       map[[3]string]*TableMetadata             // by table bucket, namespace and name
+	discarded    []*Garbage                               // of deleted tables
 }
 
 type memoryUpload struct {
@@ -35,7 +37,7 @@ type memoryUpload struct {
 }
 
 func newMemoryStore() *memoryStore {
-	return &memoryStore{buckets: map[string]map[string]*ObjectMetadata{}, created: map[string]time.Time{}, uploads: map[[3]string]*memoryUpload{}, garbage: map[string]*Garbage{}, tableBuckets: map[string]*TableBucketMetadata{}, namespaces: map[string]map[string]*NamespaceMetadata{}}
+	return &memoryStore{buckets: map[string]map[string]*ObjectMetadata{}, created: map[string]time.Time{}, uploads: map[[3]string]*memoryUpload{}, garbage: map[string]*Garbage{}, tableBuckets: map[string]*TableBucketMetadata{}, namespaces: map[string]map[string]*NamespaceMetadata{}, tables: map[[3]string]*TableMetadata{}}
 }
 
 func (s *memoryStore) CreateBucket(_ context.Context, bucket string) error {
@@ -63,7 +65,7 @@ func (s *memoryStore) ListBuckets(_ context.Context, prefix, after string, limit
 	defer s.mu.Unlock()
 	var list []*BucketMetadata
 	for _, name := range slices.Sorted(maps.Keys(s.buckets)) {
-		if strings.HasPrefix(name, prefix) && name > after && len(list) < limit {
+		if strings.HasPrefix(name, prefix) && name > after && len(list) < limit && !IsTableStorage(name) {
 			list = append(list, &BucketMetadata{name, s.created[name]})
 		}
 	}
@@ -173,7 +175,111 @@ func (s *memoryStore) DeleteNamespace(_ context.Context, bucket, name string) er
 	if _, err := s.namespace(bucket, name); err != nil {
 		return err
 	}
+	for id := range s.tables {
+		if id[0] == bucket && id[1] == name {
+			return ErrNamespaceNotEmpty
+		}
+	}
 	delete(s.namespaces[bucket], name)
+	return nil
+}
+
+func (s *memoryStore) CreateTable(_ context.Context, bucket string, table *TableMetadata) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	namespace, err := s.namespace(bucket, table.Namespace)
+	if err != nil {
+		return err
+	}
+	id := [3]string{bucket, table.Namespace, table.Name}
+	if s.tables[id] != nil {
+		return ErrTableExists
+	}
+	table.NamespaceID = namespace.ID
+	s.tables[id] = table
+	s.buckets[table.Bucket] = make(map[string]*ObjectMetadata)
+	s.created[table.Bucket] = table.Created
+	return nil
+}
+
+func (s *memoryStore) GetTable(_ context.Context, bucket, namespace, name string) (*TableMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.table(bucket, namespace, name)
+}
+
+func (s *memoryStore) table(bucket, namespace, name string) (*TableMetadata, error) {
+	if _, err := s.namespace(bucket, namespace); err != nil {
+		return nil, err
+	}
+	if table := s.tables[[3]string{bucket, namespace, name}]; table != nil {
+		return table, nil
+	}
+	return nil, ErrNoSuchTable
+}
+
+func (s *memoryStore) GetTableByID(_ context.Context, bucket, id string) (*TableMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tableBuckets[bucket] == nil {
+		return nil, ErrNoSuchTableBucket
+	}
+	for name, table := range s.tables {
+		if name[0] == bucket && table.ID == id {
+			return table, nil
+		}
+	}
+	return nil, ErrNoSuchTable
+}
+
+func (s *memoryStore) ListTables(_ context.Context, bucket string, query TablesQuery) ([]*TableMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tableBuckets[bucket] == nil {
+		return nil, ErrNoSuchTableBucket
+	}
+	if query.Namespace != "" && s.namespaces[bucket][query.Namespace] == nil {
+		return nil, ErrNoSuchNamespace
+	}
+	compare := func(a, b [3]string) int { return slices.Compare(a[:], b[:]) }
+	var list []*TableMetadata
+	for _, id := range slices.SortedFunc(maps.Keys(s.tables), compare) {
+		if id[0] == bucket && (query.Namespace == "" || id[1] == query.Namespace) && strings.HasPrefix(id[2], query.Prefix) &&
+			compare(id, [3]string{bucket, query.AfterNamespace, query.AfterName}) > 0 && len(list) < query.Limit {
+			list = append(list, s.tables[id])
+		}
+	}
+	return list, nil
+}
+
+func (s *memoryStore) DeleteTable(_ context.Context, bucket, namespace, name string, check func(*TableMetadata) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	table, err := s.table(bucket, namespace, name)
+	if err != nil {
+		return err
+	}
+	if check != nil {
+		if err := check(table); err != nil {
+			return err
+		}
+	}
+	delete(s.tables, [3]string{bucket, namespace, name})
+	for _, object := range s.buckets[table.Bucket] {
+		s.discarded = append(s.discarded, NewGarbage(object.Chunks))
+	}
+	delete(s.buckets, table.Bucket)
+	delete(s.created, table.Bucket)
+	return nil
+}
+
+func (s *memoryStore) DiscardDeletedTables(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, garbage := range s.discarded {
+		s.addGarbage(garbage)
+	}
+	s.discarded = nil
 	return nil
 }
 
@@ -492,6 +598,9 @@ func TestOpenedStoreRejectsInvalidMetadata(t *testing.T) {
 	if err := s.CreateBucket(ctx, "bkt"); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.CreateBucket(ctx, "a--table-s3"); !errors.Is(err, errInvalidBucketName) {
+		t.Errorf("CreateBucket with a name that is for tables: %v", err)
+	}
 	if err := s.CreateBucket(ctx, "a/b"); !errors.Is(err, errInvalidBucketName) {
 		t.Errorf("CreateBucket(a/b): %v", err)
 	}
@@ -521,6 +630,14 @@ func TestOpenedStoreRejectsInvalidMetadata(t *testing.T) {
 	}
 	if err := s.PutPart(ctx, "bkt", "k", id, &PartMetadata{Number: 1, Size: 3, Chunks: object.Chunks}); err != nil {
 		t.Errorf("PutPart: %v", err)
+	}
+	if err := errors.Join(s.CreateTableBucket(ctx, &TableBucketMetadata{Name: "lake"}), s.CreateNamespace(ctx, "lake", &NamespaceMetadata{Name: "sales"})); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ name, bucket string }{{"orders", "orders"}, {"orders", "A--table-s3"}, {"orders/a", "a--table-s3"}} {
+		if err := s.CreateTable(ctx, "lake", &TableMetadata{Namespace: "sales", Name: tt.name, Bucket: tt.bucket}); err == nil {
+			t.Errorf("CreateTable accepted %+v", tt)
+		}
 	}
 	for size, ok := range map[int64]bool{2: false, 3: true} {
 		err := s.CompleteUpload(ctx, "bkt", "k", id, func([]*PartMetadata, *ObjectMetadata) (*ObjectMetadata, error) {
