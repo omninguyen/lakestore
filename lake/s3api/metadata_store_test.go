@@ -24,6 +24,8 @@ type memoryStore struct {
 	uploads map[[3]string]*memoryUpload // by bucket, key and ID
 	garbage map[string]*Garbage         // by ID
 	added   int                         // to garbage, ever
+
+	tableBuckets map[string]*TableBucketMetadata
 }
 
 type memoryUpload struct {
@@ -32,7 +34,7 @@ type memoryUpload struct {
 }
 
 func newMemoryStore() *memoryStore {
-	return &memoryStore{buckets: map[string]map[string]*ObjectMetadata{}, created: map[string]time.Time{}, uploads: map[[3]string]*memoryUpload{}, garbage: map[string]*Garbage{}}
+	return &memoryStore{buckets: map[string]map[string]*ObjectMetadata{}, created: map[string]time.Time{}, uploads: map[[3]string]*memoryUpload{}, garbage: map[string]*Garbage{}, tableBuckets: map[string]*TableBucketMetadata{}}
 }
 
 func (s *memoryStore) CreateBucket(_ context.Context, bucket string) error {
@@ -84,6 +86,50 @@ func (s *memoryStore) DeleteBucket(_ context.Context, bucket string) error {
 	delete(s.buckets, bucket)
 	delete(s.created, bucket)
 	return nil
+}
+
+func (s *memoryStore) CreateTableBucket(_ context.Context, bucket *TableBucketMetadata) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tableBuckets[bucket.Name] != nil {
+		return ErrTableBucketExists
+	}
+	s.tableBuckets[bucket.Name] = bucket
+	return nil
+}
+
+func (s *memoryStore) GetTableBucket(_ context.Context, name string) (*TableBucketMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tableBuckets[name] == nil {
+		return nil, ErrNoSuchTableBucket
+	}
+	return s.tableBuckets[name], nil
+}
+
+func (s *memoryStore) ListTableBuckets(_ context.Context, prefix, after string, limit int) ([]*TableBucketMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return listMap(s.tableBuckets, prefix, after, limit), nil
+}
+
+func (s *memoryStore) DeleteTableBucket(_ context.Context, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tableBuckets[name] == nil {
+		return ErrNoSuchTableBucket
+	}
+	delete(s.tableBuckets, name)
+	return nil
+}
+
+func listMap[T any](records map[string]T, prefix, after string, limit int) (list []T) {
+	for _, name := range slices.Sorted(maps.Keys(records)) {
+		if strings.HasPrefix(name, prefix) && name > after && len(list) < limit {
+			list = append(list, records[name])
+		}
+	}
+	return list
 }
 
 func (s *memoryStore) PutObject(_ context.Context, bucket, key string, object *ObjectMetadata, check func(*ObjectMetadata) error) error {

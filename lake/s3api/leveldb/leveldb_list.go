@@ -9,19 +9,24 @@ import (
 )
 
 func (s *store) ListBuckets(_ context.Context, prefix, after string, limit int) ([]*s3api.BucketMetadata, error) {
-	var list []*s3api.BucketMetadata
-	nameStart := len(bucketKey(""))
-	iter := s.db.NewIterator(util.BytesPrefix(bucketKey(prefix)), nil)
+	return list(s, "bucket/", prefix, after, limit, func(bucket *s3api.BucketMetadata, name string) { bucket.Name = name })
+}
+
+// list returns up to limit records with names that begin with prefix and sort
+// after the name after. Their keys are their names after the key kind.
+func list[T any](s *store, kind, prefix, after string, limit int, setName func(record *T, name string)) ([]*T, error) {
+	var records []*T
+	iter := s.db.NewIterator(util.BytesPrefix([]byte(kind+prefix)), nil)
 	defer iter.Release()
-	for more := iter.Seek(bucketKey(first(prefix, after))); more && len(list) < limit; more = iter.Next() {
-		bucket, err := decode[s3api.BucketMetadata](iter.Key(), iter.Value())
+	for more := iter.Seek([]byte(kind + first(prefix, after))); more && len(records) < limit; more = iter.Next() {
+		record, err := decode[T](iter.Key(), iter.Value())
 		if err != nil {
 			return nil, err
 		}
-		bucket.Name = string(iter.Key()[nameStart:])
-		list = append(list, bucket)
+		setName(record, string(iter.Key()[len(kind):]))
+		records = append(records, record)
 	}
-	return list, iter.Error()
+	return records, iter.Error()
 }
 
 func (s *store) ListObjects(_ context.Context, bucket string, query s3api.ListQuery) ([]*s3api.ListedObject, error) {
