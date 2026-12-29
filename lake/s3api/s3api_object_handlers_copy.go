@@ -7,22 +7,20 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 )
 
-// copyHeaders are the x-amz-* headers of CopyObject that PutObject does not
-// have. S3 has more, but they are for what this gateway does not support.
-var copyHeaders = []string{
+// copySourceHeaders are the headers of a copy that say what to copy. S3 has
+// more, but they are for what this gateway does not support.
+var copySourceHeaders = []string{
 	"X-Amz-Copy-Source",
 	"X-Amz-Copy-Source-If-Match",
 	"X-Amz-Copy-Source-If-Modified-Since",
 	"X-Amz-Copy-Source-If-None-Match",
 	"X-Amz-Copy-Source-If-Unmodified-Since",
-	"X-Amz-Metadata-Directive",
-	"X-Amz-Object-Annotation-Directive",
-	"X-Amz-Tagging-Directive",
 }
 
 type copyObjectResult struct {
@@ -50,16 +48,8 @@ func newCopyObjectResult(etag string, modified time.Time, checksum *Checksum) co
 //
 // https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
 func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *s3Request) error {
-	if err := checkPutHeaders(r.Header, copyHeaders...); err != nil {
+	if err := checkCopyHeaders(r.Header, "X-Amz-Metadata-Directive", "X-Amz-Object-Annotation-Directive", "X-Amz-Tagging-Directive"); err != nil {
 		return err
-	}
-	if r.Header.Get("Range") != "" {
-		return invalidArgument("Range is not supported in a copy")
-	}
-	for name := range r.Header { // S3 computes the checksum of a copy and does not compare it
-		if strings.HasPrefix(name, "X-Amz-Checksum-") && name != "X-Amz-Checksum-Algorithm" {
-			return errNotImplemented
-		}
 	}
 	algorithm, _, err := chosenChecksum(r.Header)
 	if err != nil {
@@ -85,21 +75,13 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *s3Request) e
 		return err
 	}
 
-	bucket, key, err := parseCopySource(r.Header.Get("X-Amz-Copy-Source"))
+	source, toItself, err := s3a.copySource(r)
 	if err != nil {
 		return err
 	}
-	toItself := bucket == r.Bucket && key == r.Key
 	// S3 wants to be told of a change, even if it is none.
 	if toItself && !newMetadata && !newTags && algorithm == "" && r.Header.Get("X-Amz-Storage-Class") == "" {
 		return errCopyToItself
-	}
-	source, err := s3a.metadata.GetObject(r.Context(), bucket, key)
-	if err != nil {
-		return err
-	}
-	if err := checkSourceConditions(r.Header, source); err != nil {
-		return err
 	}
 	if source.Size > maxPutSize {
 		return errCopySourceTooLarge
@@ -140,7 +122,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *s3Request) e
 	}
 
 	return s3a.writeWhenDone(w, r, func() (any, error) {
-		copied, err := s3a.copyData(r, source, algorithm)
+		copied, err := s3a.copyData(r, source, 0, source.Size, algorithm)
 		if err != nil {
 			return nil, err
 		}
@@ -149,6 +131,23 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *s3Request) e
 		}
 		return newCopyObjectResult(copied.ETag, copied.LastModified, copied.Checksum), nil
 	})
+}
+
+// checkCopyHeaders refuses headers of a copy that are not known, like
+// checkPutHeaders.
+func checkCopyHeaders(h http.Header, known ...string) error {
+	if err := checkPutHeaders(h, append(known, copySourceHeaders...)...); err != nil {
+		return err
+	}
+	if h.Get("Range") != "" {
+		return invalidArgument("Range is not supported in a copy")
+	}
+	for name := range h { // S3 computes the checksum of a copy and does not compare it
+		if strings.HasPrefix(name, "X-Amz-Checksum-") && name != "X-Amz-Checksum-Algorithm" {
+			return errNotImplemented
+		}
+	}
+	return nil
 }
 
 // directive returns whether a header asks for the given value instead of COPY,
@@ -161,6 +160,20 @@ func directive(h http.Header, name, other string) (bool, error) {
 		return true, nil
 	}
 	return false, invalidArgument("Unknown value of " + strings.ToLower(name))
+}
+
+// copySource returns the object to copy, and whether the request copies it onto
+// itself.
+func (s3a *S3ApiServer) copySource(r *s3Request) (source *ObjectMetadata, toItself bool, err error) {
+	bucket, key, err := parseCopySource(r.Header.Get("X-Amz-Copy-Source"))
+	if err != nil {
+		return nil, false, err
+	}
+	source, err = s3a.metadata.GetObject(r.Context(), bucket, key)
+	if err != nil {
+		return nil, false, err
+	}
+	return source, bucket == r.Bucket && key == r.Key, checkSourceConditions(r.Header, source)
 }
 
 // parseCopySource returns which object an x-amz-copy-source header names.
@@ -197,20 +210,96 @@ func checkSourceConditions(h http.Header, source *ObjectMetadata) error {
 	return nil
 }
 
-// copyData stores the data of an object once more, with a checksum of the given
-// algorithm.
-func (s3a *S3ApiServer) copyData(r *s3Request, source *ObjectMetadata, algorithm string) (*PartMetadata, error) {
+type copyPartResult struct {
+	XMLName      xml.Name `xml:"CopyPartResult"`
+	XMLNS        string   `xml:"xmlns,attr"`
+	LastModified string
+	ETag         string
+	Checksum     *checksumElement
+}
+
+// UploadPartCopyHandler serves UploadPartCopy.
+//
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html
+func (s3a *S3ApiServer) UploadPartCopyHandler(w http.ResponseWriter, r *s3Request) error {
+	if err := checkCopyHeaders(r.Header, "X-Amz-Copy-Source-Range"); err != nil {
+		return err
+	}
+	number, uploadID, upload, err := s3a.uploadOfPart(r)
+	if err != nil {
+		return err
+	}
+	source, _, err := s3a.copySource(r)
+	if err != nil {
+		return err
+	}
+	offset, length, err := parseCopyRange(r.Header.Get("X-Amz-Copy-Source-Range"), source.Size)
+	if err != nil {
+		return err
+	}
+	if length > maxPutSize {
+		return errCopySourceTooLarge
+	}
+	return s3a.writeWhenDone(w, r, func() (any, error) {
+		part, err := s3a.copyData(r, source, offset, length, cmp.Or(upload.ChecksumAlgorithm, defaultChecksum))
+		if err != nil {
+			return nil, err
+		}
+		part.Number = number
+		if err := s3a.metadata.PutPart(r.Context(), r.Bucket, r.Key, uploadID, part); err != nil {
+			s3a.discardRefused(r, part.Chunks, err)
+			return nil, err
+		}
+		result := copyPartResult{XMLNS: xmlNamespace, LastModified: formatTime(part.LastModified), ETag: `"` + part.ETag + `"`}
+		if upload.ChecksumAlgorithm != "" { // S3 does not mention one that was not chosen
+			result.Checksum = new(newChecksumElement(part.Checksum))
+		}
+		return result, nil
+	})
+}
+
+var copyRangeFormat = regexp.MustCompile(`^bytes=([0-9]+)-([0-9]+)$`)
+
+// parseCopyRange returns which part of a source of the given size an
+// x-amz-copy-source-range header asks for. Unlike a Range header, it must be
+// valid and have both ends.
+func parseCopyRange(header string, size int64) (offset, length int64, err error) {
+	if header == "" {
+		return 0, size, nil
+	}
+	ends := copyRangeFormat.FindStringSubmatch(header)
+	if ends == nil {
+		return 0, 0, invalidArgument("The x-amz-copy-source-range value must be of the form bytes=first-last where first and last are the zero-based offsets of the first and last bytes to copy")
+	}
+	if size <= minPartSize {
+		return 0, 0, invalidRequest("The specified copy source is not supported as a byte-range copy source")
+	}
+	first, _ := parsePosition(ends[1])
+	last, _ := parsePosition(ends[2])
+	if first > last || last >= size {
+		return 0, 0, invalidArgument(fmt.Sprintf("Range specified is not valid for source object of size: %d", size))
+	}
+	return first, last - first + 1, nil
+}
+
+// copyData stores part of the data of an object once more, with a checksum of
+// the given algorithm.
+func (s3a *S3ApiServer) copyData(r *s3Request, source *ObjectMetadata, offset, length int64, algorithm string) (*PartMetadata, error) {
 	copied, err := s3a.storeData(r, &uploadedData{
-		Reader:   s3a.volumes.reader(r.Context(), chunkRanges(source.Chunks, 0, source.Size)),
-		size:     source.Size,
+		Reader:   s3a.volumes.reader(r.Context(), chunkRanges(source.Chunks, offset, length)),
+		size:     length,
 		checksum: &checksumVerifier{Hash: checksumAlgorithms[algorithm](), algorithm: algorithm},
 	})
 	if err != nil {
 		return nil, err
 	}
 	// Data that is damaged must not get a new checksum that matches it.
-	want := source.Checksum
-	if len(source.Parts) == 0 && copied.ETag != source.ETag ||
+	whole := length == source.Size
+	want := source.partChecksum(offset, length)
+	if whole {
+		want = source.Checksum
+	}
+	if whole && len(source.Parts) == 0 && copied.ETag != source.ETag ||
 		want != nil && want.kind() == fullObjectChecksum && want.Algorithm == algorithm && want.Value != copied.Checksum.Value {
 		s3a.discardChunks(r, copied.Chunks)
 		return nil, fmt.Errorf("the source with the ETag %s has other data: %s, %v", source.ETag, copied.ETag, *copied.Checksum)

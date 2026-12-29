@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -152,7 +153,7 @@ func (r *s3Request) selectData(object *ObjectMetadata) (selection, error) {
 		for _, part := range object.Parts {
 			data.length = part.Size
 			if part.Number == number {
-				data.checksum = object.partChecksum(part)
+				data.checksum = object.partChecksum(data.offset, data.length)
 				return data, nil
 			}
 			data.offset += part.Size
@@ -170,23 +171,42 @@ func (r *s3Request) selectData(object *ObjectMetadata) (selection, error) {
 	data.offset, data.length, data.partial, err = parseRange(r.Header.Get("Range"), object.Size)
 	if data.partial {
 		// S3 also sends the checksum of a part for a range that is just this part.
-		data.checksum = nil
-		offset := int64(0)
-		for _, part := range object.Parts {
-			if offset == data.offset && part.Size == data.length {
-				data.checksum = object.partChecksum(part)
-			}
-			offset += part.Size
-		}
+		data.checksum = object.partChecksum(data.offset, data.length)
 	}
 	return data, err
 }
 
-func (o *ObjectMetadata) partChecksum(part ObjectPart) *Checksum {
-	if o.Checksum == nil {
-		return nil
+// partChecksum returns the checksum of a part that the object was uploaded in,
+// or nil if this data is not just one part.
+func (o *ObjectMetadata) partChecksum(offset, length int64) *Checksum {
+	for _, part := range o.Parts {
+		if offset == 0 && part.Size == length && o.Checksum != nil {
+			return &Checksum{Algorithm: o.Checksum.Algorithm, Value: part.Checksum}
+		}
+		offset -= part.Size
 	}
-	return &Checksum{Algorithm: o.Checksum.Algorithm, Value: part.Checksum}
+	return nil
+}
+
+type tagging struct {
+	XMLName xml.Name `xml:"Tagging"`
+	XMLNS   string   `xml:"xmlns,attr"`
+	TagSet  struct{}
+}
+
+// GetObjectTaggingHandler serves GetObjectTagging. There is no way to give an
+// object tags yet, but clients ask for them when they copy large objects.
+//
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObjectTagging.html
+func (s3a *S3ApiServer) GetObjectTaggingHandler(w http.ResponseWriter, r *s3Request) error {
+	if err := checkReadHeaders(r.Header); err != nil {
+		return err
+	}
+	if _, err := s3a.metadata.GetObject(r.Context(), r.Bucket, r.Key); err != nil {
+		return err
+	}
+	writeDocument(w, http.StatusOK, tagging{XMLNS: xmlNamespace})
+	return nil
 }
 
 func setValidators(h http.Header, object *ObjectMetadata) {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -517,5 +518,209 @@ func TestCopyObjectSDK(t *testing.T) {
 	g.replaceStore(t, func(func() error) error { return errPreconditionFailed })
 	if _, err := client.CopyObject(t.Context(), in); !errors.As(err, &failed) || failed.ErrorCode() != "PreconditionFailed" {
 		t.Errorf("CopyObject that fails late: %v", err)
+	}
+}
+
+func TestUploadPartCopy(t *testing.T) {
+	data := randomData(minPartSize + 2*testChunkSize + 9)
+	for _, algorithm := range []string{"", "CRC32", "SHA256"} {
+		g := newTestGateway(t)
+		volume := g.seaweed.addVolume(t, "7", nil)
+		resp, body := g.put(t, "/bkt/large", data)
+		checkPut(t, "put", resp, body, "")
+		var headers []string
+		if algorithm != "" {
+			headers = []string{"x-amz-checksum-algorithm", algorithm}
+		}
+		query := g.createUpload(t, headers...)
+		want := ""
+		var list []completedPart
+		for i, tt := range []struct{ source, byteRange, data string }{
+			{"bkt/large", "bytes=" + strconv.Itoa(testChunkSize+1) + "-" + strconv.Itoa(testChunkSize+minPartSize), data[testChunkSize+1 : testChunkSize+minPartSize+1]},
+			{"/bkt/large", "", data},
+			{"bkt/large", "bytes=0-" + strconv.Itoa(len(data)-1), data},
+			{"bkt/key", "", testData},
+		} {
+			// The first one is replaced.
+			for range 2 {
+				resp, body = g.copy(t, "/bkt/new?"+query+"&partNumber="+strconv.Itoa(i+1), tt.source, "x-amz-copy-source-range", tt.byteRange)
+			}
+			checkPut(t, tt.byteRange, resp, body, "")
+			part := g.upload(query).parts[i+1]
+			sum := checksumOf(cmp.Or(algorithm, defaultChecksum), tt.data)
+			if part.Number != i+1 || part.ETag != md5Hex(tt.data) || *part.Checksum != *sum || part.Size != int64(len(tt.data)) {
+				t.Errorf("%s %s: %+v, %v", algorithm, tt.byteRange, part, part.Checksum)
+			}
+			result := `<CopyPartResult xmlns="` + xmlNamespace + `"><LastModified>` + formatTime(part.LastModified) + "</LastModified><ETag>&#34;" + part.ETag + "&#34;</ETag>"
+			if algorithm != "" {
+				result += "<Checksum" + algorithm + ">" + sum.Value + "</Checksum" + algorithm + ">"
+			}
+			if body != xml.Header+result+"</CopyPartResult>" {
+				t.Errorf("%s %s: %s", algorithm, tt.byteRange, body)
+			}
+			list = append(list, completedPart{i + 1, part.ETag, []checksumElement{newChecksumElement(part.Checksum)}})
+			want += tt.data
+		}
+		resp, body = g.complete(t, query, list)
+		checkCompleted(t, algorithm, resp, body)
+		if _, got := g.do(t, "GET", "/bkt/new"); got != want {
+			t.Errorf("%s: got %d other bytes", algorithm, len(got))
+		}
+		if resp, body = g.do(t, "DELETE", "/bkt/new"); resp.StatusCode != http.StatusNoContent {
+			t.Errorf("delete: %s", body)
+		}
+		if left := g.filesLeft(t, volume); left != len(data)/testChunkSize+1 {
+			t.Errorf("%s: %d files are left with those of the source", algorithm, left)
+		}
+	}
+}
+
+func TestUploadPartCopyRefused(t *testing.T) {
+	g := newTestGateway(t)
+	volume := g.seaweed.addVolume(t, "7", nil)
+	size := int64(maxPutSize + 2)
+	for key, size := range map[string]int64{"large": size, "small": minPartSize} {
+		if err := g.store.PutObject(t.Context(), "bkt", key, &ObjectMetadata{Size: size, ETag: "x", LastModified: testModified, Chunks: lostChunks(size)}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	query := g.createUpload(t)
+	for _, tt := range []struct {
+		query, source, code string
+		headers             []string
+	}{
+		{"", "", "InvalidArgument", nil},
+		{"", "bkt/missing", "NoSuchKey", nil},
+		{"", "missing/key", "NoSuchBucket", nil},
+		{"", "bkt/key?versionId=1", "NotImplemented", nil},
+		{"&partNumber=0", "bkt/key", "InvalidArgument", nil},
+		{"&partNumber=10001", "bkt/key", "InvalidArgument", nil},
+		{"", "bkt/key", "PreconditionFailed", []string{"x-amz-copy-source-if-none-match", testETag}},
+		{"", "bkt/large", "InvalidRequest", nil},
+		{"", "bkt/large", "InvalidRequest", []string{"x-amz-copy-source-range", "bytes=1-5368709121"}},
+		{"", "bkt/large", "InternalError", []string{"x-amz-copy-source-range", "bytes=1-5368709120"}}, // there is no data
+		{"", "bkt/large", "InvalidArgument", []string{"x-amz-copy-source-range", "bytes=1-5368709122"}},
+		{"", "bkt/large", "InvalidArgument", []string{"x-amz-copy-source-range", "bytes=5368709122-5368709122"}},
+		{"", "bkt/large", "InvalidArgument", []string{"x-amz-copy-source-range", "bytes=0-99999999999999999999"}},
+		{"", "bkt/large", "InvalidArgument", []string{"x-amz-copy-source-range", "bytes=2-1"}},
+		{"", "bkt/large", "InvalidArgument", []string{"x-amz-copy-source-range", "bytes=1-"}},
+		{"", "bkt/large", "InvalidArgument", []string{"x-amz-copy-source-range", "bytes=-1"}},
+		{"", "bkt/large", "InvalidArgument", []string{"x-amz-copy-source-range", "0-1"}},
+		{"", "bkt/large", "InvalidArgument", []string{"x-amz-copy-source-range", "bytes=0-1,3-4"}},
+		{"", "bkt/large", "InvalidArgument", []string{"Range", "bytes=0-1"}},
+		{"", "bkt/small", "InvalidRequest", []string{"x-amz-copy-source-range", "bytes=0-1"}},
+		{"", "bkt/key", "NotImplemented", []string{"x-amz-metadata-directive", "COPY"}},
+		{"", "bkt/key", "NotImplemented", []string{"x-amz-checksum-crc32", "AAAAAA=="}},
+	} {
+		uri := "/bkt/new?" + query + cmp.Or(tt.query, "&partNumber=1")
+		resp, body := g.copy(t, uri, tt.source, tt.headers...)
+		checkPut(t, tt.query+" "+tt.source+" "+strings.Join(tt.headers, " "), resp, body, tt.code)
+	}
+	resp, body := g.copy(t, "/bkt/new?partNumber=1&uploadId=1", "bkt/key")
+	checkPut(t, "missing upload", resp, body, "NoSuchUpload")
+	if n := len(g.upload(query).parts); n != 0 || volume.uploads != 0 {
+		t.Errorf("%d parts, %d uploads", n, volume.uploads)
+	}
+}
+
+// A part can be checked too if the source was uploaded in the same parts.
+func TestUploadPartCopyDamaged(t *testing.T) {
+	g := newTestGateway(t)
+	volume := g.seaweed.addVolume(t, "7", nil)
+	query := g.createUpload(t)
+	data := randomData(minPartSize + 5)
+	resp, body := g.complete(t, query, g.uploadParts(t, query, data, 1, 2))
+	checkCompleted(t, "complete", resp, body)
+	source, err := g.store.GetObject(t.Context(), "bkt", "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume.mu.Lock()
+	volume.files[source.Chunks[len(source.Chunks)-1].FileID] = "dada!"
+	volume.mu.Unlock()
+	query = g.createUpload(t)
+	for _, tt := range []struct{ byteRange, code string }{
+		{"bytes=0-5242879", ""},
+		{"bytes=5242880-5242884", "InternalError"},
+		{"", "InternalError"},
+		{"bytes=5242880-5242883", ""}, // nobody can tell
+	} {
+		resp, body := g.copy(t, "/bkt/new?"+query+"&partNumber=1", "bkt/new", "x-amz-copy-source-range", tt.byteRange)
+		checkPut(t, tt.byteRange, resp, body, tt.code)
+	}
+	if left := g.filesLeft(t, volume); left != len(source.Chunks)+1 {
+		t.Errorf("%d files are left", left)
+	}
+}
+
+func TestUploadPartCopyLate(t *testing.T) {
+	setForTest(t, &keepAliveInterval, 5*time.Millisecond)
+	g := newTestGateway(t)
+	query := ""
+	volume := g.seaweed.addVolume(t, "7", func(int) int {
+		g.send(t, "DELETE", "/bkt/new?"+query, "") // while the data is on its way
+		return 0
+	})
+	volume.delay = 60 * time.Millisecond
+	query = g.createUpload(t)
+	resp, body := g.copy(t, "/bkt/new?"+query+"&partNumber=1", "bkt/key")
+	checkPut(t, "aborted", resp, body, "NoSuchUpload")
+	if left := g.filesLeft(t, volume); left != 0 || resp.StatusCode != http.StatusOK {
+		t.Errorf("status %d, %d files are left", resp.StatusCode, left)
+	}
+}
+
+func TestGetObjectTagging(t *testing.T) {
+	g := newTestGateway(t)
+	resp, body := g.do(t, "GET", "/bkt/key?tagging")
+	if resp.StatusCode != http.StatusOK || body != xml.Header+`<Tagging xmlns="`+xmlNamespace+`"><TagSet></TagSet></Tagging>` {
+		t.Errorf("status %d, %s", resp.StatusCode, body)
+	}
+	for uri, code := range map[string]string{"/bkt/missing?tagging": "NoSuchKey", "/missing/key?tagging": "NoSuchBucket"} {
+		resp, body := g.do(t, "GET", uri)
+		checkPut(t, uri, resp, body, code)
+	}
+	resp, body = g.do(t, "GET", "/bkt/key?tagging", "x-amz-expected-bucket-owner", "1")
+	checkPut(t, "owner", resp, body, "NotImplemented")
+}
+
+func TestUploadPartCopySDK(t *testing.T) {
+	g := newTestGateway(t)
+	g.seaweed.addVolume(t, "7", nil)
+	client := g.signedClient(t)
+	data := randomData(2 * minPartSize)
+	bucket, key := aws.String("bkt"), aws.String("sdk")
+	if _, err := client.PutObject(t.Context(), &s3.PutObjectInput{Bucket: bucket, Key: aws.String("ả+ b"), Body: strings.NewReader(data)}); err != nil {
+		t.Fatal(err)
+	}
+	upload, err := client.CreateMultipartUpload(t.Context(), &s3.CreateMultipartUploadInput{Bucket: bucket, Key: key, ChecksumAlgorithm: types.ChecksumAlgorithmSha256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parts []types.CompletedPart
+	for i, byteRange := range []string{"bytes=0-5242879", "bytes=5242880-10485759"} {
+		number := aws.Int32(int32(i + 1))
+		out, err := client.UploadPartCopy(t.Context(), &s3.UploadPartCopyInput{Bucket: bucket, Key: key, UploadId: upload.UploadId, PartNumber: number, CopySource: aws.String("bkt/%E1%BA%A3%2B%20b"), CopySourceRange: aws.String(byteRange)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.CopyPartResult.LastModified == nil {
+			t.Errorf("part %d has no time", i+1)
+		}
+		parts = append(parts, types.CompletedPart{PartNumber: number, ETag: out.CopyPartResult.ETag, ChecksumSHA256: out.CopyPartResult.ChecksumSHA256})
+	}
+	if _, err := client.CompleteMultipartUpload(t.Context(), &s3.CompleteMultipartUploadInput{Bucket: bucket, Key: key, UploadId: upload.UploadId, MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := client.GetObject(t.Context(), &s3.GetObjectInput{Bucket: bucket, Key: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(out.Body); err != nil || string(got) != data {
+		t.Errorf("got %d other bytes, %v", len(got), err)
+	}
+	tags, err := client.GetObjectTagging(t.Context(), &s3.GetObjectTaggingInput{Bucket: bucket, Key: key})
+	if err != nil || len(tags.TagSet) != 0 {
+		t.Errorf("GetObjectTagging: %+v, %v", tags, err)
 	}
 }
