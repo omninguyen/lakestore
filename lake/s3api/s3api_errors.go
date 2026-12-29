@@ -26,6 +26,8 @@ var (
 	ErrBucketAlreadyOwnedByYou       = &s3Error{"BucketAlreadyOwnedByYou", "The bucket you tried to create already exists, and you own it.", http.StatusConflict}
 	ErrBucketNotEmpty                = &s3Error{"BucketNotEmpty", "The bucket you tried to delete is not empty.", http.StatusConflict}
 	errContentSHA256Mismatch         = &s3Error{"XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.", http.StatusBadRequest}
+	errCopySourceTooLarge            = &s3Error{"InvalidRequest", "The specified copy source is larger than the maximum allowable size for a copy source: 5368709120", http.StatusBadRequest}
+	errCopyToItself                  = &s3Error{"InvalidRequest", "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.", http.StatusBadRequest}
 	errEntityTooSmall                = &s3Error{"EntityTooSmall", "Your proposed upload is smaller than the minimum allowed object size. Each part must be at least 5 MB in size, except the last part.", http.StatusBadRequest}
 	errEntityTooLarge                = &s3Error{"EntityTooLarge", "Your proposed upload exceeds the maximum allowed object size.", http.StatusBadRequest}
 	errIncompleteBody                = &s3Error{"IncompleteBody", "You did not provide the number of bytes specified by the Content-Length HTTP header.", http.StatusBadRequest}
@@ -109,6 +111,10 @@ type errorResponse struct {
 	RequestID string `xml:"RequestId"`
 }
 
+func newErrorResponse(r *s3Request, e *s3Error) errorResponse {
+	return errorResponse{Code: e.Code, Message: e.Message, Resource: r.URL.Path, RequestID: r.ID}
+}
+
 func writeError(w http.ResponseWriter, r *s3Request, e *s3Error) {
 	// Drop headers a handler set for the object it meant to send. It sets
 	// Content-Range for an error only: it says how large the object is.
@@ -120,7 +126,7 @@ func writeError(w http.ResponseWriter, r *s3Request, e *s3Error) {
 		w.WriteHeader(e.Status)
 		return
 	}
-	writeDocument(w, e.Status, errorResponse{Code: e.Code, Message: e.Message, Resource: r.URL.Path, RequestID: r.ID})
+	writeDocument(w, e.Status, newErrorResponse(r, e))
 }
 
 // writeDocument sends an XML document. Its type describes the elements.

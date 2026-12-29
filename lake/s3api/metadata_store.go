@@ -20,8 +20,9 @@ import (
 // if any byte does.
 //
 // Chunks belong to one object or part each. When a write removes or replaces
-// their owner, the store keeps them as garbage, in the same write: otherwise
-// nothing would know of them after a crash, and they would never be deleted.
+// their owner, the store keeps those that the new object does not have as
+// garbage, in the same write: otherwise nothing would know of them after a
+// crash, and they would never be deleted.
 type MetadataStore interface {
 	// CreateBucket adds a bucket. It returns ErrBucketAlreadyOwnedByYou if the
 	// bucket exists.
@@ -216,6 +217,22 @@ type Garbage struct {
 // NewGarbage returns garbage that has just lost its owner, or never had one.
 func NewGarbage(chunks []Chunk) *Garbage {
 	return &Garbage{Due: time.Now().Add(garbageDelay).UTC(), Chunks: chunks}
+}
+
+// UnusedChunks returns the chunks of an object that the one replacing it does not
+// have. They are garbage. Either object can be nil for none.
+func UnusedChunks(current, object *ObjectMetadata) []Chunk {
+	if current == nil {
+		return nil
+	}
+	if object == nil {
+		return current.Chunks
+	}
+	inObject := make(map[string]bool, len(object.Chunks))
+	for _, chunk := range object.Chunks {
+		inObject[chunk.FileID] = true
+	}
+	return slices.DeleteFunc(slices.Clone(current.Chunks), func(chunk Chunk) bool { return inObject[chunk.FileID] })
 }
 
 // SplitParts splits the parts of an upload into those whose data its object has,

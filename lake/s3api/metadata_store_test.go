@@ -102,9 +102,7 @@ func (s *memoryStore) PutObject(_ context.Context, bucket, key string, object *O
 }
 
 func (s *memoryStore) replaceObject(bucket, key string, object *ObjectMetadata) {
-	if current := s.buckets[bucket][key]; current != nil {
-		s.addGarbage(NewGarbage(current.Chunks))
-	}
+	s.addGarbage(NewGarbage(UnusedChunks(s.buckets[bucket][key], object)))
 	s.buckets[bucket][key] = object
 }
 
