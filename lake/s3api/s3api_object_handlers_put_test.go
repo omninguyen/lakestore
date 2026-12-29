@@ -123,7 +123,7 @@ func TestPutObjectMetadata(t *testing.T) {
 	}
 	args := []string{
 		"X-Amz-Meta-City", "=?UTF-8?B?SHXhur8=?=", "x-amz-meta-raw", "Huế", "x-amz-meta-list", "a", "x-amz-meta-list", "b", "x-amz-meta-odd", "=?x",
-		"x-amz-acl", "bucket-owner-full-control", "x-amz-storage-class", "STANDARD", "x-amz-request-payer", "requester", "x-amz-checksum-algorithm", "CRC32C",
+		"x-amz-acl", "bucket-owner-full-control", "x-amz-storage-class", "STANDARD", "x-amz-request-payer", "requester", "x-amz-api-version", "2006-03-01", "x-amz-checksum-algorithm", "CRC32C",
 	}
 	for name, value := range headers {
 		args = append(args, name, value)
