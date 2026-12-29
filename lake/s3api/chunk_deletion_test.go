@@ -162,6 +162,7 @@ type closableStore struct {
 	MetadataStore
 	t      *testing.T
 	closed atomic.Bool
+	failed atomic.Bool // DiscardDeletedTables
 }
 
 func (s *closableStore) ListGarbage(ctx context.Context, due time.Time, after string, limit int) ([]*Garbage, error) {
@@ -172,6 +173,14 @@ func (s *closableStore) ListGarbage(ctx context.Context, due time.Time, after st
 	}()
 	time.Sleep(2 * time.Millisecond) // so that this is what goes on most of the time
 	return s.MetadataStore.ListGarbage(ctx, due, after, limit)
+}
+
+// DiscardDeletedTables fails the first time.
+func (s *closableStore) DiscardDeletedTables(ctx context.Context) error {
+	if !s.failed.Swap(true) {
+		return errors.New("disk full")
+	}
+	return s.MetadataStore.DiscardDeletedTables(ctx)
 }
 
 func (s *closableStore) Close() error {
@@ -206,6 +215,29 @@ func TestRunDeletesGarbage(t *testing.T) {
 			}
 		}
 	}
+
+	// The files of a table become garbage once the table is deleted.
+	for _, err := range []error{
+		store.CreateTableBucket(ctx, &TableBucketMetadata{Name: "lake"}),
+		store.CreateNamespace(ctx, "lake", &NamespaceMetadata{Name: "sales"}),
+		store.CreateTable(ctx, "lake", &TableMetadata{Namespace: "sales", Name: "orders", Bucket: "a--table-s3"}),
+		store.PutObject(ctx, "a--table-s3", "k", &ObjectMetadata{Chunks: []Chunk{{"7,9", 4}}}, nil),
+		store.DeleteTable(ctx, "lake", "sales", "orders", nil),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		list, err := store.MetadataStore.ListGarbage(ctx, time.Now().Add(garbageDelay), "", 1)
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("the file of a deleted table is not garbage, %v", err)
+		}
+		if len(list) == 1 && list[0].Chunks[0].FileID == "7,9" {
+			break
+		}
+	}
+
 	cancel()
 	if err := <-done; err != nil || !store.closed.Load() {
 		t.Errorf("Run: %v, closed the store: %v", err, store.closed.Load())

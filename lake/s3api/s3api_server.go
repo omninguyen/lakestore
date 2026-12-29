@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -215,6 +216,9 @@ func (s3a *S3ApiServer) call(w http.ResponseWriter, r *s3Request, h handlerFunc)
 		if r.Identity, r.signature, err = s3a.iam.authenticate(r.Request, r.Service, r.payloadHash(), time.Now()); err != nil {
 			return err
 		}
+	}
+	if IsTableStorage(r.Bucket) && !slices.Contains(tableStorageOperations, r.Op) {
+		return errMethodNotAllowed
 	}
 	return h(w, r)
 }

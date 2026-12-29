@@ -210,7 +210,7 @@ func reservedBucketName(name string) bool {
 			return true
 		}
 	}
-	for _, suffix := range []string{"-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3", "-an"} {
+	for _, suffix := range []string{"-s3alias", "--ol-s3", ".mrap", "--x-s3", tableStorageSuffix, "-an"} {
 		if strings.HasSuffix(name, suffix) {
 			return true
 		}

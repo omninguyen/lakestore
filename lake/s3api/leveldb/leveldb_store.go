@@ -4,7 +4,6 @@ package leveldb
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -53,7 +52,7 @@ type store struct {
 	// Creating and deleting a bucket excludes all writes to it, too. These are
 	// always locked before those of keys.
 	buckets [1024]sync.RWMutex
-	// Writes to table buckets lock only one of these.
+	// Writes to table buckets lock one of these before any of the above.
 	tableBuckets [64]sync.Mutex
 	seed         maphash.Seed
 }
@@ -112,6 +111,9 @@ func (s *store) bucketLock(bucket string) *sync.RWMutex {
 }
 
 func bucketKey(bucket string) []byte {
+	if s3api.IsTableStorage(bucket) { // not one that ListBuckets returns
+		return []byte("tablestorage/" + bucket)
+	}
 	return []byte("bucket/" + bucket)
 }
 
@@ -170,9 +172,6 @@ func (s *store) CreateBucket(_ context.Context, bucket string) error {
 	return s.db.Put(bucketKey(bucket), value, durable)
 }
 
-// uploadsPerBatch keeps the batches of DeleteBucket small.
-const uploadsPerBatch = 100
-
 func (s *store) DeleteBucket(ctx context.Context, bucket string) error {
 	lock := s.bucketLock(bucket)
 	lock.Lock()
@@ -183,27 +182,67 @@ func (s *store) DeleteBucket(ctx context.Context, bucket string) error {
 	case len(objects) > 0:
 		return s3api.ErrBucketNotEmpty
 	}
+	return s.discard(ctx, bucket, bucketKey(bucket))
+}
+
+// These keep the batches of discard small.
+const (
+	discardedRecords = 100
+	discardedChunks  = 1000
+)
+
+// discard makes garbage of all objects and uploads in a bucket that nobody can
+// write to, and then deletes a record. It continues where it was interrupted.
+func (s *store) discard(ctx context.Context, bucket string, record []byte) error {
 	batch := new(leveldb.Batch)
-	for after, afterID := "", ""; ; {
-		uploads, err := s.ListUploads(ctx, bucket, s3api.ListQuery{After: after, Limit: uploadsPerBatch}, afterID)
-		if err != nil {
+	records, chunks := 0, 0
+	written := func(newChunks int) error {
+		records++
+		chunks += newChunks
+		if records < discardedRecords && chunks < discardedChunks {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
 			return err
-		}
-		for _, upload := range uploads {
-			after, afterID = upload.Key, upload.UploadID
-			if err := s.abortUpload(batch, bucket, upload.Key, upload.UploadID); err != nil {
-				return err
-			}
-		}
-		if len(uploads) < uploadsPerBatch {
-			break
 		}
 		if err := s.db.Write(batch, durable); err != nil {
 			return err
 		}
+		records, chunks = 0, 0
 		batch.Reset()
+		return nil
 	}
-	batch.Delete(bucketKey(bucket))
+
+	objects := s.db.NewIterator(util.BytesPrefix(objectKey(bucket, "")), nil)
+	defer objects.Release()
+	for objects.Next() {
+		object, err := decode[s3api.ObjectMetadata](objects.Key(), objects.Value())
+		if err != nil {
+			return err
+		}
+		if err := putGarbage(batch, s3api.NewGarbage(object.Chunks)); err != nil {
+			return err
+		}
+		batch.Delete(objects.Key())
+		if err := written(len(object.Chunks)); err != nil {
+			return err
+		}
+	}
+	uploads := s.db.NewIterator(util.BytesPrefix(uploadPrefix(bucket, "")), nil)
+	defer uploads.Release()
+	for uploads.Next() {
+		key, uploadID := splitUploadKey(uploads.Key()[len(uploadPrefix(bucket, "")):])
+		if err := s.abortUpload(batch, bucket, key, uploadID); err != nil {
+			return err
+		}
+		if err := written(0); err != nil {
+			return err
+		}
+	}
+	if err := errors.Join(objects.Error(), uploads.Error()); err != nil {
+		return err
+	}
+	batch.Delete(record)
 	return s.db.Write(batch, durable)
 }
 
@@ -272,10 +311,16 @@ func replaceObject(batch *leveldb.Batch, bucket, key string, current, object *s3
 
 func (s *store) GetObject(_ context.Context, bucket, key string) (*s3api.ObjectMetadata, error) {
 	object, err := s.currentObject(bucket, key)
-	if err == nil && object == nil {
-		err = cmp.Or(s.checkBucket(bucket), error(s3api.ErrNoSuchKey))
+	if err != nil {
+		return nil, err
 	}
-	return object, err
+	if err := s.checkBucketOf(bucket, object != nil); err != nil {
+		return nil, err
+	}
+	if object == nil {
+		return nil, s3api.ErrNoSuchKey
+	}
+	return object, nil
 }
 
 func (s *store) CreateUpload(_ context.Context, bucket, key, uploadID string, upload *s3api.UploadMetadata) error {
@@ -292,10 +337,16 @@ func (s *store) CreateUpload(_ context.Context, bucket, key, uploadID string, up
 
 func (s *store) GetUpload(_ context.Context, bucket, key, uploadID string) (*s3api.UploadMetadata, error) {
 	upload, err := get[s3api.UploadMetadata](s, uploadKey(bucket, key, uploadID))
-	if err == nil && upload == nil {
-		err = cmp.Or(s.checkBucket(bucket), error(s3api.ErrNoSuchUpload))
+	if err != nil {
+		return nil, err
 	}
-	return upload, err
+	if err := s.checkBucketOf(bucket, upload != nil); err != nil {
+		return nil, err
+	}
+	if upload == nil {
+		return nil, s3api.ErrNoSuchUpload
+	}
+	return upload, nil
 }
 
 func (s *store) PutPart(ctx context.Context, bucket, key, uploadID string, part *s3api.PartMetadata) error {
@@ -449,4 +500,14 @@ func (s *store) checkBucket(bucket string) error {
 		return s3api.ErrNoSuchBucket
 	}
 	return err
+}
+
+// checkBucketOf checks the bucket that a record is in, if it was found. That proves
+// that the bucket exists, unless it is for the files of a table, whose records can
+// stay for longer.
+func (s *store) checkBucketOf(bucket string, found bool) error {
+	if found && !s3api.IsTableStorage(bucket) {
+		return nil
+	}
+	return s.checkBucket(bucket)
 }

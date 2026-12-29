@@ -2,10 +2,14 @@ package store_test
 
 import (
 	"cmp"
+	"context"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -184,8 +188,407 @@ func testNamespaces(t *testing.T, s s3api.MetadataStore) {
 	}
 }
 
+// newTable returns a table whose ID and bucket have this number, which no other
+// table had.
+func newTable(namespace, name string, id int) *s3api.TableMetadata {
+	return &s3api.TableMetadata{
+		Namespace:    namespace,
+		Name:         name,
+		ID:           fmt.Sprint("id-", id),
+		Created:      time.Date(2026, 1, 2, 3, 4, 5, 678, time.UTC),
+		Modified:     time.Date(2026, 1, 3, 3, 4, 5, 678, time.UTC),
+		VersionToken: fmt.Sprint("token-", id),
+		Bucket:       fmt.Sprintf("storage-%d--table-s3", id),
+	}
+}
+
+// createTable creates a table and checks that the store knows it.
+func createTable(t *testing.T, s s3api.MetadataStore, bucket, namespace, name string, id int) *s3api.TableMetadata {
+	t.Helper()
+	created := newTable(namespace, name, id)
+	if err := s.CreateTable(t.Context(), bucket, created); err != nil {
+		t.Fatal(err)
+	}
+	want := newTable(namespace, name, id)
+	want.NamespaceID = "id of " + namespace
+	if !reflect.DeepEqual(created, want) {
+		t.Errorf("created %+v, want %+v", created, want)
+	}
+	checkTable(t, s, bucket, want)
+	return want
+}
+
+func checkTable(t *testing.T, s s3api.MetadataStore, bucket string, want *s3api.TableMetadata) {
+	t.Helper()
+	if got, err := s.GetTable(t.Context(), bucket, want.Namespace, want.Name); err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("GetTable = %+v, %v; want %+v", got, err, want)
+	}
+	if got, err := s.GetTableByID(t.Context(), bucket, want.ID); err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("GetTableByID = %+v, %v; want %+v", got, err, want)
+	}
+}
+
+func testTables(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	if err := s.CreateTableBucket(ctx, newTableBucket("tables")); err != nil {
+		t.Fatal(err)
+	}
+	for _, namespace := range []string{"sales", "sales_eu"} {
+		if err := s.CreateNamespace(ctx, "tables", newNamespace(namespace)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orders := createTable(t, s, "tables", "sales", "orders", 1)
+	createTable(t, s, "tables", "sales_eu", "orders", 2)
+	inOther := createTable(t, s, "reopened", "sales", "orders", 3)
+	if err := s.CreateTable(ctx, "tables", newTable("sales", "orders", 4)); !errors.Is(err, s3api.ErrTableExists) {
+		t.Errorf("CreateTable again: %v", err)
+	}
+	checkTable(t, s, "tables", orders)
+
+	for _, tt := range []struct {
+		bucket, namespace, name string
+		want                    error
+	}{
+		{"tables", "sales", "order", s3api.ErrNoSuchTable},
+		{"tables", "sales", "orders2", s3api.ErrNoSuchTable},
+		{"tables", "sale", "orders", s3api.ErrNoSuchNamespace},
+		{"missing", "sales", "orders", s3api.ErrNoSuchTableBucket},
+	} {
+		if got, err := s.GetTable(ctx, tt.bucket, tt.namespace, tt.name); got != nil || !errors.Is(err, tt.want) {
+			t.Errorf("GetTable(%q, %q, %q) = %v, %v; want %v", tt.bucket, tt.namespace, tt.name, got, err, tt.want)
+		}
+		called := false
+		err := s.DeleteTable(ctx, tt.bucket, tt.namespace, tt.name, func(*s3api.TableMetadata) error { called = true; return nil })
+		if !errors.Is(err, tt.want) || called {
+			t.Errorf("DeleteTable(%q, %q, %q) = %v, checked: %t; want %v", tt.bucket, tt.namespace, tt.name, err, called, tt.want)
+		}
+		if errors.Is(tt.want, s3api.ErrNoSuchTable) {
+			continue
+		}
+		if err := s.CreateTable(ctx, tt.bucket, newTable(tt.namespace, tt.name, 4)); !errors.Is(err, tt.want) {
+			t.Errorf("CreateTable(%q, %q, %q) = %v; want %v", tt.bucket, tt.namespace, tt.name, err, tt.want)
+		}
+	}
+	for bucket, want := range map[string]error{"tables": s3api.ErrNoSuchTable, "missing": s3api.ErrNoSuchTableBucket} {
+		if got, err := s.GetTableByID(ctx, bucket, "id-3"); got != nil || !errors.Is(err, want) {
+			t.Errorf("GetTableByID in %s = %v, %v; want %v", bucket, got, err, want)
+		}
+	}
+	if _, err := s.GetBucket(ctx, "storage-4--table-s3"); !errors.Is(err, s3api.ErrNoSuchBucket) {
+		t.Errorf("a table that was not created has a bucket: %v", err)
+	}
+
+	refused := errors.New("refused")
+	err := s.DeleteTable(ctx, "tables", "sales", "orders", func(table *s3api.TableMetadata) error {
+		if !reflect.DeepEqual(table, orders) {
+			t.Errorf("checked %+v", table)
+		}
+		return refused
+	})
+	if !errors.Is(err, refused) {
+		t.Errorf("DeleteTable: %v", err)
+	}
+	checkTable(t, s, "tables", orders)
+	if err := s.DeleteNamespace(ctx, "tables", "sales"); !errors.Is(err, s3api.ErrNamespaceNotEmpty) {
+		t.Errorf("DeleteNamespace with a table: %v", err)
+	}
+	if err := s.DeleteTable(ctx, "tables", "sales", "orders", func(*s3api.TableMetadata) error { return nil }); err != nil {
+		t.Errorf("DeleteTable: %v", err)
+	}
+	if got, err := s.GetTableByID(ctx, "tables", "id-1"); !errors.Is(err, s3api.ErrNoSuchTable) {
+		t.Errorf("GetTableByID of a deleted table: %v, %v", got, err)
+	}
+	if err := s.DeleteTable(ctx, "tables", "sales", "orders", nil); !errors.Is(err, s3api.ErrNoSuchTable) {
+		t.Errorf("DeleteTable again: %v", err)
+	}
+	checkTable(t, s, "reopened", inOther)
+	createTable(t, s, "tables", "sales", "orders", 5)
+	if got, err := s.GetTableByID(ctx, "tables", "id-1"); !errors.Is(err, s3api.ErrNoSuchTable) {
+		t.Errorf("GetTableByID of a table that was replaced: %v, %v", got, err)
+	}
+	if err := s.DeleteTable(ctx, "tables", "sales", "orders", nil); err != nil {
+		t.Errorf("DeleteTable of the new table: %v", err)
+	}
+	if err := s.DeleteNamespace(ctx, "tables", "sales"); err != nil {
+		t.Errorf("DeleteNamespace without tables: %v", err)
+	}
+}
+
+// testListTables compares lists with those of a simple search.
+func testListTables(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	for _, bucket := range []string{"list", "list-2"} {
+		if err := s.CreateTableBucket(ctx, newTableBucket(bucket)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := func(query s3api.TablesQuery) (names [][2]string, err error) {
+		tables, err := s.ListTables(ctx, "list", query)
+		for _, table := range tables {
+			names = append(names, [2]string{table.Namespace, table.Name})
+			if got, err := s.GetTable(ctx, "list", table.Namespace, table.Name); err != nil || !reflect.DeepEqual(got, table) {
+				t.Errorf("listed %+v, but it is %+v, %v", table, got, err)
+			}
+		}
+		return names, err
+	}
+	if names, err := list(s3api.TablesQuery{Limit: 9}); err != nil || names != nil {
+		t.Errorf("tables before the first: %v, %v", names, err)
+	}
+
+	texts := []string{"a", "a0", "a_", "aa", "ab", "ab0", "b", "z", "zz"}
+	namespaces := []string{"0", "a", "a0", "a_", "ab", "none", "zz"}
+	var all [][2]string
+	for i, namespace := range namespaces {
+		for _, bucket := range []string{"list", "list-2"} {
+			if err := s.CreateNamespace(ctx, bucket, newNamespace(namespace)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if namespace == "none" {
+			continue
+		}
+		createTable(t, s, "list-2", namespace, "other", 100+i)
+		for j, name := range texts {
+			if (i+j)%4 != 0 {
+				createTable(t, s, "list", namespace, name, 200+10*i+j)
+				all = append(all, [2]string{namespace, name})
+			}
+		}
+	}
+	none := ""
+	for _, namespace := range append(namespaces, none) {
+		for _, prefix := range append(texts, none, "0", "zzz") {
+			for _, after := range append(all, [2]string{}, [2]string{"a", "a1"}, [2]string{"a1", "a"}, [2]string{"zzz", "a"}) {
+				for _, limit := range []int{1, 3, 1000} {
+					var want [][2]string
+					for _, name := range all {
+						if (namespace == none || name[0] == namespace) && strings.HasPrefix(name[1], prefix) && slices.Compare(name[:], after[:]) > 0 && len(want) < limit {
+							want = append(want, name)
+						}
+					}
+					query := s3api.TablesQuery{Namespace: namespace, Prefix: prefix, AfterNamespace: after[0], AfterName: after[1], Limit: limit}
+					if got, err := list(query); err != nil || !slices.Equal(got, want) {
+						t.Fatalf("ListTables(%+v) = %v, %v; want %v", query, got, err, want)
+					}
+				}
+			}
+		}
+	}
+	if names, err := list(s3api.TablesQuery{Namespace: "a1", Limit: 9}); names != nil || !errors.Is(err, s3api.ErrNoSuchNamespace) {
+		t.Errorf("tables in a missing namespace: %v, %v", names, err)
+	}
+	for _, namespace := range []string{"", "a"} {
+		if tables, err := s.ListTables(ctx, "missing", s3api.TablesQuery{Namespace: namespace, Limit: 9}); tables != nil || !errors.Is(err, s3api.ErrNoSuchTableBucket) {
+			t.Errorf("tables in a missing table bucket: %v, %v", tables, err)
+		}
+	}
+}
+
+// interrupted is a context that is cancelled once it was asked a number of times.
+type interrupted struct {
+	context.Context
+	left int
+}
+
+func (c *interrupted) Err() error {
+	if c.left--; c.left < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A table has a bucket for its files, which goes with it.
+func testTableStorage(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	checkGarbage(t, s)
+	// The name of one begins like that of the other.
+	createTable(t, s, "reopened", "sales", "gone", 550)
+	createTable(t, s, "reopened", "sales", "stays", 55)
+	const gone, stays = "storage-550--table-s3", "storage-55--table-s3"
+	if bucket, err := s.GetBucket(ctx, gone); err != nil || bucket.Name != gone || !bucket.Created.Equal(newTable("", "", 0).Created) {
+		t.Errorf("GetBucket: %v, %v", bucket, err)
+	}
+	if buckets, err := s.ListBuckets(ctx, "storage-", "", 9); err != nil || len(buckets) != 0 {
+		t.Errorf("ListBuckets has the storage of tables: %v, %v", buckets, err)
+	}
+
+	var written []string
+	add := func(bucket, key, etag string, chunks int) {
+		t.Helper()
+		object := NewObject(etag)
+		for i := range chunks {
+			object.Chunks = append(object.Chunks, NewObject(fmt.Sprintf("%s-%d", etag, i)).Chunks...)
+			written = append(written, fmt.Sprintf("%s-%d", etag, i))
+		}
+		if err := s.PutObject(ctx, bucket, key, object, nil); err != nil {
+			t.Fatal(err)
+		}
+		written = append(written, etag)
+	}
+	addUpload := func(bucket, key string, id int, etags ...string) {
+		t.Helper()
+		if err := s.CreateUpload(ctx, bucket, key, uploadID(id), newUpload("")); err != nil {
+			t.Fatal(err)
+		}
+		for i, etag := range etags {
+			if err := s.PutPart(ctx, bucket, key, uploadID(id), newPart(i+1, etag)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		written = append(written, etags...)
+	}
+	add(stays, "data/0", "stays", 0)
+	addUpload(stays, "data/1", 900, "stays too")
+	written = nil
+	for i := range 250 { // more than fit in a write
+		add(gone, fmt.Sprint("data/", i), fmt.Sprint("file", i), 0)
+	}
+	add(gone, "large", "large", 700)
+	add(gone, "larger", "larger", 1500)
+	for i := range 120 {
+		addUpload(gone, fmt.Sprint("data/", i%7), 901+i, fmt.Sprint("part", i), fmt.Sprint("part2-", i))
+	}
+	if err := s.DiscardDeletedTables(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkGarbage(t, s)
+	if err := s.DeleteTable(ctx, "reopened", "sales", "gone", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	isGone := func(when string) {
+		t.Helper()
+		_, getErr := s.GetObject(ctx, gone, "data/0")
+		_, missingErr := s.GetObject(ctx, gone, "missing")
+		_, bucketErr := s.GetBucket(ctx, gone)
+		_, uploadErr := s.GetUpload(ctx, gone, "data/0", uploadID(901))
+		_, partsErr := s.ListParts(ctx, gone, "data/0", uploadID(901), 0, 9)
+		_, listErr := s.ListObjects(ctx, gone, s3api.ListQuery{Limit: 9})
+		_, uploadsErr := s.ListUploads(ctx, gone, s3api.ListQuery{Limit: 9}, "")
+		for name, err := range map[string]error{
+			"GetObject":              getErr,
+			"GetObject, missing key": missingErr,
+			"GetBucket":              bucketErr,
+			"GetUpload":              uploadErr,
+			"ListParts":              partsErr,
+			"ListObjects":            listErr,
+			"ListUploads":            uploadsErr,
+			"DeleteBucket":           s.DeleteBucket(ctx, gone),
+			"PutObject":              s.PutObject(ctx, gone, "data/0", NewObject("late"), nil),
+			"DeleteObject":           s.DeleteObject(ctx, gone, "data/0", nil),
+			"CreateUpload":           s.CreateUpload(ctx, gone, "data/0", uploadID(899), newUpload("")),
+			"PutPart":                s.PutPart(ctx, gone, "data/0", uploadID(901), newPart(3, "late")),
+			"AbortUpload":            s.AbortUpload(ctx, gone, "data/0", uploadID(901)),
+			"CompleteUpload": s.CompleteUpload(ctx, gone, "data/0", uploadID(901), func([]*s3api.PartMetadata, *s3api.ObjectMetadata) (*s3api.ObjectMetadata, error) {
+				return NewObject("late"), nil
+			}),
+		} {
+			if !errors.Is(err, s3api.ErrNoSuchBucket) {
+				t.Errorf("%s %s: %v", name, when, err)
+			}
+		}
+	}
+	isGone("after the deletion")
+	// Whatever interrupts this, it goes on where it was.
+	interruptions := 0
+	for ; ; interruptions++ {
+		err := s.DiscardDeletedTables(&interrupted{ctx, 1})
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, context.Canceled) || interruptions > 100 {
+			t.Fatalf("DiscardDeletedTables: %v", err)
+		}
+	}
+	if interruptions < 4 {
+		t.Errorf("everything was discarded in %d batches", interruptions+1)
+	}
+	isGone("after the files were discarded")
+	checkGarbage(t, s, written...)
+	if err := s.DiscardDeletedTables(ctx); err != nil {
+		t.Error(err)
+	}
+	checkGarbage(t, s)
+	if got, err := s.GetObject(ctx, stays, "data/0"); err != nil || got.ETag != "stays" {
+		t.Errorf("a file of another table: %v, %v", got, err)
+	}
+	if parts, err := s.ListParts(ctx, stays, "data/1", uploadID(900), 0, 9); err != nil || len(parts) != 1 {
+		t.Errorf("an upload to another table: %v, %v", parts, err)
+	}
+}
+
+// Whatever is written while a table is deleted becomes garbage, or is refused.
+func testDeleteTableDuringWrites(t *testing.T, s s3api.MetadataStore) {
+	ctx := t.Context()
+	checkGarbage(t, s)
+	var written []string
+	refused := 0
+	for round := range 20 {
+		id := 300 + round
+		createTable(t, s, "reopened", "sales", "race", id)
+		bucket := fmt.Sprintf("storage-%d--table-s3", id)
+		var mu sync.Mutex
+		done := func(etag string, err error) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				written = append(written, etag)
+			case errors.Is(err, s3api.ErrNoSuchBucket):
+				refused++
+			default:
+				t.Error(err)
+			}
+		}
+		var wg sync.WaitGroup
+		for w := range 4 {
+			wg.Go(func() {
+				for i := range 10 {
+					etag := fmt.Sprintf("race%d-%d-%d", round, w, i)
+					if w%2 == 0 {
+						done(etag, s.PutObject(ctx, bucket, etag, NewObject(etag), nil))
+						continue
+					}
+					id := uploadID(2000 + 100*round + 10*w + i)
+					err := s.CreateUpload(ctx, bucket, etag, id, newUpload(""))
+					if err == nil {
+						err = s.PutPart(ctx, bucket, etag, id, newPart(1, etag))
+					}
+					done(etag, err)
+				}
+			})
+		}
+		for i := 0; i < round*50; i++ {
+			runtime.Gosched()
+		}
+		if err := s.DeleteTable(ctx, "reopened", "sales", "race", nil); err != nil {
+			t.Error(err)
+		}
+		if err := s.DiscardDeletedTables(ctx); err != nil {
+			t.Error(err)
+		}
+		wg.Wait()
+	}
+	t.Logf("%d writes, %d refused", len(written), refused)
+	checkGarbage(t, s, written...)
+
+	// The next process discards these.
+	for i := range 3 {
+		createTable(t, s, "reopened", "sales", "left", 70+i)
+		bucket := fmt.Sprintf("storage-%d--table-s3", 70+i)
+		if err := s.PutObject(ctx, bucket, "k", NewObject(fmt.Sprint("left", i)), nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DeleteTable(ctx, "reopened", "sales", "left", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // testCreateDuringDeletion creates namespaces while their table bucket is
-// deleted. Either fails.
+// deleted, and tables while their namespace is. Either fails.
 func testCreateDuringDeletion(t *testing.T, s s3api.MetadataStore) {
 	ctx := t.Context()
 	var deletions, creations int
@@ -214,6 +617,32 @@ func testCreateDuringDeletion(t *testing.T, s s3api.MetadataStore) {
 		}
 	}
 	t.Logf("%d creations and %d deletions came first", creations, deletions)
+
+	if err := s.CreateTableBucket(ctx, newTableBucket("race")); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 200 {
+		if err := s.CreateNamespace(ctx, "race", newNamespace("n")); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var created, deleted error
+		wg.Go(func() { created = s.CreateTable(ctx, "race", newTable("n", "t", 1000+i)) })
+		if i%2 == 0 {
+			runtime.Gosched()
+		}
+		deleted = s.DeleteNamespace(ctx, "race", "n")
+		wg.Wait()
+		switch {
+		case created == nil && errors.Is(deleted, s3api.ErrNamespaceNotEmpty):
+			if err := cmp.Or(s.DeleteTable(ctx, "race", "n", "t", nil), s.DeleteNamespace(ctx, "race", "n")); err != nil {
+				t.Fatal(err)
+			}
+		case deleted == nil && errors.Is(created, s3api.ErrNoSuchNamespace):
+		default:
+			t.Fatalf("created: %v, deleted: %v", created, deleted)
+		}
+	}
 }
 
 // checkTables checks what is left of the other tests after a restart.
@@ -231,4 +660,14 @@ func checkTables(t *testing.T, s s3api.MetadataStore) {
 	if got, err := s.GetNamespace(ctx, "reopened", "sales"); err != nil || !reflect.DeepEqual(got, newNamespace("sales")) {
 		t.Errorf("GetNamespace = %v, %v", got, err)
 	}
+	orders := newTable("sales", "orders", 3)
+	orders.NamespaceID = "id of sales"
+	checkTable(t, s, "reopened", orders)
+	if got, err := s.GetTable(ctx, "reopened", "sales", "left"); !errors.Is(err, s3api.ErrNoSuchTable) {
+		t.Errorf("GetTable of a deleted one: %v, %v", got, err)
+	}
+	if err := s.DiscardDeletedTables(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkGarbage(t, s, "left0", "left1", "left2")
 }

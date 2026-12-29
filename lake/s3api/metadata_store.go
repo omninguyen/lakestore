@@ -62,8 +62,33 @@ type MetadataStore interface {
 	// ListNamespaces returns the namespaces of a table bucket like ListBuckets. It
 	// returns ErrNoSuchTableBucket if there is no such table bucket.
 	ListNamespaces(ctx context.Context, bucket, prefix, after string, limit int) ([]*NamespaceMetadata, error)
-	// DeleteNamespace returns the errors of GetNamespace.
+	// DeleteNamespace returns ErrNamespaceNotEmpty if there are tables, and the
+	// errors of GetNamespace.
 	DeleteNamespace(ctx context.Context, bucket, name string) error
+
+	// CreateTable adds a table to a table bucket, and the bucket for its files,
+	// which ListBuckets does not return. It sets NamespaceID. It returns
+	// ErrTableExists if there is a table with this name in the namespace, and the
+	// errors of GetNamespace.
+	CreateTable(ctx context.Context, bucket string, table *TableMetadata) error
+	// GetTable returns ErrNoSuchTable, or the errors of GetNamespace, if there is
+	// no such table.
+	GetTable(ctx context.Context, bucket, namespace, name string) (*TableMetadata, error)
+	// GetTableByID returns ErrNoSuchTableBucket or ErrNoSuchTable if there is no
+	// such table.
+	GetTableByID(ctx context.Context, bucket, id string) (*TableMetadata, error)
+	// ListTables returns the tables that a query selects, in the order of their
+	// namespaces and then of their names. It returns ErrNoSuchTableBucket or
+	// ErrNoSuchNamespace if there is nowhere to look for them.
+	ListTables(ctx context.Context, bucket string, query TablesQuery) ([]*TableMetadata, error)
+	// DeleteTable removes a table and the bucket for its files. If check is not
+	// nil, it gets the table, and an error from it is returned instead. Other
+	// errors are those of GetTable.
+	//
+	// What is in the bucket can take long to remove, so it stays in the store until
+	// DiscardDeletedTables makes garbage of it, also after a crash.
+	DeleteTable(ctx context.Context, bucket, namespace, name string, check func(table *TableMetadata) error) error
+	DiscardDeletedTables(ctx context.Context) error
 
 	// PutObject adds an object, or replaces the one with the same key. It
 	// returns ErrNoSuchBucket if there is no such bucket.
@@ -300,6 +325,38 @@ type NamespaceMetadata struct {
 	Created time.Time `json:"created"`
 }
 
+// TableMetadata is what the gateway knows about a table, stored as JSON too.
+type TableMetadata struct {
+	Namespace    string    `json:"-"` // set by the store, like the name
+	Name         string    `json:"-"`
+	ID           string    `json:"id"`
+	NamespaceID  string    `json:"namespaceId"`
+	Created      time.Time `json:"created"`
+	Modified     time.Time `json:"modified"`
+	VersionToken string    `json:"versionToken"` // differs after each change
+	Bucket       string    `json:"bucket"`       // for its files
+}
+
+// TablesQuery selects tables in a table bucket.
+type TablesQuery struct {
+	Namespace string // only tables in it, unless it is empty
+	Prefix    string // only names that begin with it
+	// Only tables after the one with this name in this namespace, which need not
+	// exist.
+	AfterNamespace, AfterName string
+	Limit                     int // not 0
+}
+
+// tableStorageSuffix is what the names of the buckets for the files of tables
+// end with. No other bucket can have such a name.
+const tableStorageSuffix = "--table-s3"
+
+// IsTableStorage reports whether a bucket has this name because it is for the
+// files of a table.
+func IsTableStorage(bucket string) bool {
+	return strings.HasSuffix(bucket, tableStorageSuffix)
+}
+
 // OpenStoreFunc opens a metadata store. Its argument is the section of the
 // metadata configuration for this kind of database, or nil if there is none.
 type OpenStoreFunc func(config json.RawMessage) (MetadataStore, error)
@@ -351,7 +408,7 @@ type checkedStore struct {
 }
 
 func (s checkedStore) CreateBucket(ctx context.Context, bucket string) error {
-	if !validBucketName(bucket) {
+	if !validBucketName(bucket) || IsTableStorage(bucket) {
 		return errInvalidBucketName
 	}
 	return s.MetadataStore.CreateBucket(ctx, bucket)
@@ -369,6 +426,16 @@ func (s checkedStore) CreateNamespace(ctx context.Context, bucket string, namesp
 		return err
 	}
 	return s.MetadataStore.CreateNamespace(ctx, bucket, namespace)
+}
+
+func (s checkedStore) CreateTable(ctx context.Context, bucket string, table *TableMetadata) error {
+	if !tableNameFormat.MatchString(table.Name) {
+		return errInvalidTable
+	}
+	if !validBucketName(table.Bucket) || !IsTableStorage(table.Bucket) {
+		return errInvalidBucketName
+	}
+	return s.MetadataStore.CreateTable(ctx, bucket, table)
 }
 
 func (s checkedStore) PutObject(ctx context.Context, bucket, key string, object *ObjectMetadata, check func(current *ObjectMetadata) error) error {

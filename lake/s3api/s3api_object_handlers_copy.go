@@ -191,6 +191,9 @@ func parseCopySource(header string) (bucket, key string, err error) {
 	if !validBucketName(bucket) {
 		return "", "", errInvalidBucketName
 	}
+	if IsTableStorage(bucket) {
+		return "", "", errMethodNotAllowed
+	}
 	return bucket, key, checkKey(key)
 }
 
