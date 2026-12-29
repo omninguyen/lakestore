@@ -264,6 +264,80 @@ func TestReadFromMovedVolume(t *testing.T) {
 	}
 }
 
+// A copy must not fail because a server is gone for a moment.
+func TestChunkReader(t *testing.T) {
+	setForTest(t, &attemptTimeout, 100*time.Millisecond)
+	setForTest(t, &retryDelay, time.Millisecond)
+	data := randomData(3*testChunkSize + 7)
+	chunks := []Chunk{{"7,a", testChunkSize}, {"7,b", 2 * testChunkSize}, {"7,c", 7}}
+	for _, tt := range []struct {
+		name string
+		fail func(w http.ResponseWriter, r *http.Request)
+		want error // if it fails every time
+	}{
+		{"busy", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }, errSlowDown},
+		{"cut off", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", fmt.Sprint(2*testChunkSize-1))
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(make([]byte, testChunkSize))
+			panic(http.ErrAbortHandler)
+		}, errServiceUnavailable},
+		{"hanging", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", fmt.Sprint(2*testChunkSize-1))
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(make([]byte, testChunkSize))
+			http.NewResponseController(w).Flush()
+			<-r.Context().Done()
+		}, errServiceUnavailable},
+	} {
+		for _, failures := range []int32{0, maxAttempts - 1, maxAttempts} {
+			f := newFakeSeaweed(t)
+			var requests atomic.Int32 // for the second chunk
+			f.move("7", serveHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+				file := data[testChunkSize : 3*testChunkSize]
+				switch r.URL.Path {
+				case "/7,a":
+					file = data[:testChunkSize]
+				case "/7,c":
+					file = data[3*testChunkSize:]
+				default:
+					if requests.Add(1) <= failures {
+						tt.fail(w, r)
+						return
+					}
+				}
+				http.ServeContent(w, r, "", time.Time{}, strings.NewReader(file))
+			}))
+			c := newTestVolumeClient(f.master)
+			// All but the first byte of the second chunk, and part of the others.
+			ranges := []chunkRange{{chunks[0], 5, testChunkSize - 5}, {chunks[1], 1, 2*testChunkSize - 1}, {chunks[2], 0, 6}}
+			want := data[5:testChunkSize] + data[testChunkSize+1:3*testChunkSize+6]
+			reader := c.reader(t.Context(), ranges)
+			got, err := io.ReadAll(reader)
+			if failures < maxAttempts {
+				if err != nil || string(got) != want {
+					t.Errorf("%s %d times: %d bytes, %v", tt.name, failures, len(got), err)
+				}
+				continue
+			}
+			if !errors.Is(err, tt.want) || string(got) != want[:testChunkSize-5] {
+				t.Errorf("%s: %d bytes, %v", tt.name, len(got), err)
+			}
+			if got, err := io.ReadAll(reader); err != nil || string(got) != want[testChunkSize-5:] {
+				t.Errorf("%s: %d bytes after the failure, %v", tt.name, len(got), err)
+			}
+		}
+	}
+
+	f := newFakeSeaweed(t)
+	f.move("7", serveHTTP(t, answer(503)))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if n, err := newTestVolumeClient(f.master).reader(ctx, []chunkRange{{chunks[2], 0, 7}}).Read(make([]byte, 9)); n != 0 || err == nil {
+		t.Errorf("read %d bytes after the request was canceled, %v", n, err)
+	}
+}
+
 func TestDeleteChunks(t *testing.T) {
 	f := newFakeSeaweed(t)
 	volume := f.addVolume(t, "7", nil)
@@ -395,5 +469,19 @@ func TestHeadDoesNotReadData(t *testing.T) {
 	}
 	if g.seaweed.lookups != 0 {
 		t.Errorf("%d lookups", g.seaweed.lookups)
+	}
+}
+
+func TestRetryStopsWithRequest(t *testing.T) {
+	setForTest(t, &retryDelay, time.Hour)
+	ctx, cancel := context.WithCancel(t.Context())
+	attempts := 0
+	err := retry(ctx, func() error {
+		attempts++
+		cancel()
+		return errServiceUnavailable
+	})
+	if attempts != 1 || !errors.Is(err, errServiceUnavailable) {
+		t.Errorf("%d attempts, %v", attempts, err)
 	}
 }

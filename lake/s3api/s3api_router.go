@@ -17,6 +17,7 @@ type operation string
 const (
 	opAbortMultipartUpload    operation = "AbortMultipartUpload"
 	opCompleteMultipartUpload operation = "CompleteMultipartUpload"
+	opCopyObject              operation = "CopyObject"
 	opCreateBucket            operation = "CreateBucket"
 	opCreateMultipartUpload   operation = "CreateMultipartUpload"
 	opDeleteBucket            operation = "DeleteBucket"
@@ -139,7 +140,8 @@ func exactQueries(names ...string) mux.MatcherFunc {
 const objectPath = "/{object:(?s).+}"
 
 // newRouter registers the S3 routes. The first match wins, so routes with a
-// query must come before the plain route for the same method and path.
+// query or a header must come before the plain route for the same method and
+// path.
 func (s3a *S3ApiServer) newRouter() *mux.Router {
 	notImplemented := s3a.handle("", func(http.ResponseWriter, *s3Request) error {
 		return errNotImplemented
@@ -185,6 +187,8 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 		bucket.Methods(http.MethodPost).Path(path).MatcherFunc(exactQueries("delete")).
 			Handler(s3a.handle(opDeleteObjects, s3a.DeleteObjectsHandler))
 	}
+	bucket.Methods(http.MethodPut).Path(objectPath).Headers("X-Amz-Copy-Source", "").MatcherFunc(exactQueries()).
+		Handler(s3a.handle(opCopyObject, s3a.CopyObjectHandler))
 	for _, route := range []struct {
 		method  string
 		queries []string

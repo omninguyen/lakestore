@@ -63,12 +63,12 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 	}
 	// The metadata of a large object is larger than some databases accept.
 	large := NewObject("large")
-	large.Chunks = make([]s3api.Chunk, 1<<16)
 	large.Size = 512 << 30
-	for i := range large.Chunks {
-		large.Chunks[i] = s3api.Chunk{FileID: fmt.Sprintf("%d,01637037d6", i), Size: 8 << 20}
-	}
-	for range 2 { // the second time, the store has to write as much garbage
+	for i := range 2 { // the second time, the store has to write as much garbage
+		large.Chunks = make([]s3api.Chunk, 1<<16)
+		for j := range large.Chunks {
+			large.Chunks[j] = s3api.Chunk{FileID: fmt.Sprintf("%d,%d1637037d6", j, i), Size: 8 << 20}
+		}
 		if err := s.PutObject(ctx, "bkt", "large", large, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -258,8 +258,10 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 			t.Fatal(err)
 		}
 		checkGarbage(t, s)
-		if err := s.PutObject(ctx, "bkt", keys[0], NewObject("0"), nil); err != nil {
-			t.Fatal(err)
+		for _, etag := range []string{"replaced", "0"} {
+			if err := s.PutObject(ctx, "bkt", keys[0], NewObject(etag), nil); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
@@ -269,7 +271,7 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 		if _, err := s.GetObject(ctx, "bkt2", "counter"); !errors.Is(err, s3api.ErrNoSuchKey) {
 			t.Errorf("GetObject of a deleted object: %v", err)
 		}
-		checkGarbage(t, s, "0")
+		checkGarbage(t, s, "0", "replaced")
 		if err := s.AbortUpload(ctx, "bkt", "k", uploadID(0)); err != nil {
 			t.Errorf("AbortUpload of an older upload: %v", err)
 		}
@@ -880,6 +882,33 @@ func testGarbage(t *testing.T, s s3api.MetadataStore) {
 	}
 	checkGarbage(t, s, "a", "b")
 
+	// The next object has a chunk of this one, and the one after that has the
+	// same chunks.
+	for i, etag := range []string{"d", "e", "f"} {
+		object := NewObject("d")
+		object.ETag = etag
+		if i > 0 {
+			object.Chunks = object.Chunks[1:]
+		}
+		if err := s.PutObject(ctx, "bkt2", "garbage", object, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.GetObject(ctx, "bkt2", "garbage"); err != nil || !reflect.DeepEqual(got, object) {
+			t.Errorf("object %s: %v, %v", etag, got, err)
+		}
+	}
+	list, err := s.ListGarbage(ctx, time.Now().Add(24*time.Hour), "", 7)
+	var fids []string
+	for _, garbage := range list {
+		for _, chunk := range garbage.Chunks {
+			fids = append(fids, chunk.FileID)
+		}
+	}
+	if slices.Sort(fids); err != nil || !slices.Equal(fids, []string{"3,c", "3,d", "4,c"}) {
+		t.Errorf("garbage of objects with the same chunks: %v, %v", fids, err)
+	}
+	checkGarbage(t, s)
+
 	// Each of these has two chunks.
 	start := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
 	for i, etag := range []string{"0", "1", "2", "3", "4"} {
@@ -916,7 +945,7 @@ func testGarbage(t *testing.T, s s3api.MetadataStore) {
 	if list, err := s.ListGarbage(ctx, start.Add(30*time.Second), "", 100); err != nil || len(list) != 3 {
 		t.Errorf("garbage after an update: %v, %v", list, err)
 	}
-	list, err := s.ListGarbage(ctx, start.Add(time.Hour), "", 100)
+	list, err = s.ListGarbage(ctx, start.Add(time.Hour), "", 100)
 	if err != nil || len(list) != 4 {
 		t.Fatalf("garbage after an update: %v, %v", list, err)
 	}

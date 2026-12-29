@@ -67,6 +67,25 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *s3Request) er
 	}
 
 	// Refuse what is bound to fail before the client sends its data.
+	if err := s3a.checkWrite(r, check); err != nil {
+		return err
+	}
+
+	stored, err := s3a.storeData(r, data)
+	if err != nil {
+		return err
+	}
+	if err := s3a.putStored(r, stored, headers, userMetadata, check); err != nil {
+		return err
+	}
+	w.Header().Set("ETag", `"`+stored.ETag+`"`)
+	setChecksum(w.Header(), stored.Checksum)
+	w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+// checkWrite reports whether an object could be written now. A check can be nil.
+func (s3a *S3ApiServer) checkWrite(r *s3Request, check func(current *ObjectMetadata) error) error {
 	current, err := s3a.metadata.GetObject(r.Context(), r.Bucket, r.Key)
 	if errors.Is(err, ErrNoSuchKey) {
 		current = nil
@@ -74,32 +93,26 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *s3Request) er
 		return err
 	}
 	if check != nil {
-		if err := check(current); err != nil {
-			return err
-		}
+		return check(current)
 	}
+	return nil
+}
 
-	stored, err := s3a.storeData(r, data)
-	if err != nil {
-		return err
-	}
-	err = s3a.metadata.PutObject(r.Context(), r.Bucket, r.Key, &ObjectMetadata{
-		Size:         stored.Size,
-		ETag:         stored.ETag,
-		LastModified: stored.LastModified,
+// putStored adds the object with this data, which is discarded if that fails.
+func (s3a *S3ApiServer) putStored(r *s3Request, data *PartMetadata, headers, userMetadata map[string]string, check func(current *ObjectMetadata) error) error {
+	err := s3a.metadata.PutObject(r.Context(), r.Bucket, r.Key, &ObjectMetadata{
+		Size:         data.Size,
+		ETag:         data.ETag,
+		LastModified: data.LastModified,
 		Headers:      headers,
 		UserMetadata: userMetadata,
-		Checksum:     stored.Checksum,
-		Chunks:       stored.Chunks,
+		Checksum:     data.Checksum,
+		Chunks:       data.Chunks,
 	}, check)
 	if err != nil {
-		s3a.discardRefused(r, stored.Chunks, err)
-		return err
+		s3a.discardRefused(r, data.Chunks, err)
 	}
-	w.Header().Set("ETag", `"`+stored.ETag+`"`)
-	setChecksum(w.Header(), stored.Checksum)
-	w.WriteHeader(http.StatusOK)
-	return nil
+	return err
 }
 
 // uploadedData is the data in a request, and what the client says about it.

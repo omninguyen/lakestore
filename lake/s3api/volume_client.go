@@ -204,16 +204,88 @@ type bufferedBody struct {
 	io.Closer
 }
 
+// reader returns a reader for parts of chunks. It holds one at a time in memory:
+// unlike the body that open returns, it can try again when the data stops
+// coming.
+func (c *volumeClient) reader(ctx context.Context, ranges []chunkRange) io.Reader {
+	return &chunkReader{ctx: ctx, volumes: c, ranges: ranges, reuse: func() {}}
+}
+
+type chunkReader struct {
+	ctx     context.Context
+	volumes *volumeClient
+	ranges  []chunkRange // that are still to be loaded
+	data    []byte       // the rest of the one before
+	reuse   func()       // gives back the buffer of data
+}
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		r.reuse()
+		r.reuse = func() {}
+		if len(r.ranges) == 0 {
+			return 0, io.EOF
+		}
+		buf, reuse := r.volumes.buffer(r.ranges[0].length)
+		if err := r.volumes.load(r.ctx, r.ranges[0], buf); err != nil {
+			return 0, err
+		}
+		r.data, r.reuse, r.ranges = buf, reuse, r.ranges[1:]
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// load reads part of a chunk into buf, which has its length.
+func (c *volumeClient) load(ctx context.Context, r chunkRange, buf []byte) error {
+	return retry(ctx, func() error {
+		ctx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		defer cancel()
+		body, err := c.open(ctx, r)
+		if err != nil {
+			return err
+		}
+		defer body.Close()
+		if _, err := io.ReadFull(body, buf); err != nil {
+			return fmt.Errorf("%w: read %s: %w", errServiceUnavailable, r.FileID, err)
+		}
+		return nil
+	})
+}
+
 const (
 	defaultChunkSize = 8 << 20
 	parallelUploads  = 4 // for one object, each with a chunk in memory
-	uploadAttempts   = 3
-	uploadTimeout    = time.Minute // for one attempt
+	maxAttempts      = 3 // to store or load a chunk
 	parallelDeletes  = 16
 )
 
-// retryDelay is the wait before the second attempt. It doubles after that.
-var retryDelay = 200 * time.Millisecond
+var (
+	attemptTimeout = time.Minute
+	retryDelay     = 200 * time.Millisecond // before the second attempt; it doubles after that
+)
+
+// retry calls attempt until it succeeds, or has failed too often.
+func retry(ctx context.Context, attempt func() error) error {
+	delay := retryDelay
+	var errs []error
+	for {
+		err := attempt()
+		if err == nil {
+			return nil
+		}
+		if errs = append(errs, err); len(errs) == maxAttempts {
+			return joinErrors(errs)
+		}
+		select {
+		case <-time.After(delay):
+			delay *= 2
+		case <-ctx.Done():
+			return joinErrors(errs)
+		}
+	}
+}
 
 var deleteTimeout = 10 * time.Second // for one file
 
@@ -274,8 +346,8 @@ func (c *volumeClient) upload(ctx context.Context, data io.Reader, size int64) (
 // buffer returns a buffer for n bytes, and a function to call when nothing uses
 // it any more.
 func (c *volumeClient) buffer(n int64) ([]byte, func()) {
-	if n <= c.chunkSize/2 {
-		return make([]byte, n), func() {} // small uploads must not take up a whole chunk
+	if n <= c.chunkSize/2 || n > c.chunkSize {
+		return make([]byte, n), func() {} // little data must not take up a whole chunk
 	}
 	buf, ok := c.buffers.Get().(*[]byte)
 	if !ok {
@@ -289,31 +361,21 @@ func (c *volumeClient) buffer(n int64) ([]byte, func()) {
 // server. It returns the files that failed but may be there all the same.
 func (c *volumeClient) store(ctx context.Context, data []byte) (fid string, failed []string, err error) {
 	sum := crc32.Checksum(data, castagnoli)
-	delay := retryDelay
-	var errs []error
-	for attempt := range uploadAttempts {
-		if attempt > 0 {
-			select {
-			case <-time.After(delay):
-				delay *= 2
-			case <-ctx.Done():
-				return "", failed, joinErrors(errs)
-			}
-		}
-		server, fid, err := c.assign(ctx)
+	err = retry(ctx, func() error {
+		server, assigned, err := c.assign(ctx)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("assign a file: %w", err))
-			continue
+			return fmt.Errorf("assign a file: %w", err)
 		}
-		if err = c.put(ctx, server, fid, data, sum); err == nil {
-			return fid, failed, nil
+		if err = c.put(ctx, server, assigned, data, sum); err == nil {
+			fid = assigned
+			return nil
 		}
-		errs = append(errs, fmt.Errorf("write %s to %s: %w", fid, server, err))
 		if dial := new(net.OpError); !errors.As(err, &dial) || dial.Op != "dial" { // the server got something
-			failed = append(failed, fid)
+			failed = append(failed, assigned)
 		}
-	}
-	return "", failed, joinErrors(errs)
+		return fmt.Errorf("write %s to %s: %w", assigned, server, err)
+	})
+	return fid, failed, err
 }
 
 // assign asks the master for a new file ID and the server to write it to.
@@ -347,7 +409,7 @@ func unavailable(status int) *s3Error {
 // disk before it answers. This goes on even if ctx is done: the server may
 // complete a write that is cut off, and only after the file has been deleted.
 func (c *volumeClient) put(ctx context.Context, server, fid string, data []byte, sum uint32) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), uploadTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), attemptTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://"+server+"/"+fid+"?fsync=true", bytes.NewReader(data))
 	if err != nil {
