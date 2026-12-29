@@ -37,6 +37,7 @@ func (s3a *S3ApiServer) addIcebergRoutes(router *mux.Router) {
 		{http.MethodGet, "/v1/{prefix}/namespaces/{namespace}/tables", opListTables, s3a.IcebergListTablesHandler},
 		{http.MethodPost, "/v1/{prefix}/namespaces/{namespace}/tables", opCreateTable, s3a.IcebergCreateTableHandler},
 		{http.MethodGet, "/v1/{prefix}/namespaces/{namespace}/tables/{table}", opGetTable, s3a.IcebergLoadTableHandler},
+		{http.MethodPost, "/v1/{prefix}/namespaces/{namespace}/tables/{table}", opUpdateTableLocation, s3a.IcebergUpdateTableHandler},
 		{http.MethodHead, "/v1/{prefix}/namespaces/{namespace}/tables/{table}", opGetTable, s3a.IcebergTableExistsHandler},
 		{http.MethodDelete, "/v1/{prefix}/namespaces/{namespace}/tables/{table}", opDeleteTable, s3a.IcebergDropTableHandler},
 		{http.MethodPost, "/v1/{prefix}/tables/rename", opRenameTable, s3a.IcebergRenameTableHandler},
@@ -141,12 +142,16 @@ func writeIcebergError(w http.ResponseWriter, e *s3Error) {
 		kind = "AlreadyExistsException"
 	case ErrNamespaceNotEmpty:
 		kind = "NamespaceNotEmptyException"
+	case errCommitStateUnknown:
+		kind = "CommitStateUnknownException"
 	default:
 		switch e.Status {
 		case http.StatusBadRequest:
 			kind = "BadRequestException"
 		case http.StatusForbidden:
 			kind = "ForbiddenException"
+		case http.StatusConflict:
+			kind = "CommitFailedException"
 		case http.StatusNotImplemented:
 			kind = "UnsupportedOperationException"
 		case http.StatusServiceUnavailable:

@@ -47,6 +47,9 @@ func marshalMetadata(metadata icebergtable.Metadata) (json.RawMessage, error) {
 			fields[name] = value
 		}
 	}
+	if fields["schema"] != nil && fields["partition-spec"] == nil { // only version 1 has them
+		fields["partition-spec"] = json.RawMessage("[]")
+	}
 	return json.Marshal(fields)
 }
 

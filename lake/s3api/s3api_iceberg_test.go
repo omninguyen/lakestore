@@ -40,6 +40,7 @@ func checkIceberg(t *testing.T, name string, resp *http.Response, body, kind str
 		"NoSuchTableException":          http.StatusNotFound,
 		"AlreadyExistsException":        http.StatusConflict,
 		"NamespaceNotEmptyException":    http.StatusConflict,
+		"CommitFailedException":         http.StatusConflict,
 		"InternalServerError":           http.StatusInternalServerError,
 		"UnsupportedOperationException": http.StatusNotImplemented,
 	}[kind]
