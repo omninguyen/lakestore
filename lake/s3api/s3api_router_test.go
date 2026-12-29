@@ -150,6 +150,7 @@ func TestRoute(t *testing.T) {
 		{"HEAD", "/bkt/key?versionId=v", errNotImplemented},
 		{"PUT", "/bkt/key?acl", errNotImplemented},
 		{"PUT", "/bkt/key?partNumber=1", errNotImplemented},
+		{"PUT", "/bkt/key?x-amz-copy-source=bkt%2Fa", errNotImplemented},
 		{"PUT", "/bkt/key?partNumber=1&uploadId=u&tagging", errNotImplemented},
 		{"HEAD", "/bkt/key?uploadId=u", errNotImplemented},
 		{"GET", "/bkt/key?uploadId=u&versionId=v", errNotImplemented},

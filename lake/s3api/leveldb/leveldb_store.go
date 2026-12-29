@@ -253,12 +253,11 @@ func (s *store) currentObject(bucket, key string) (*s3api.ObjectMetadata, error)
 }
 
 // replaceObject adds to a batch what makes object the one with this key. The
-// chunks of the current one become garbage. Either can be nil for no object.
+// chunks that only the current one has become garbage. Either can be nil for no
+// object.
 func replaceObject(batch *leveldb.Batch, bucket, key string, current, object *s3api.ObjectMetadata) error {
-	if current != nil {
-		if err := putGarbage(batch, s3api.NewGarbage(current.Chunks)); err != nil {
-			return err
-		}
+	if err := putGarbage(batch, s3api.NewGarbage(s3api.UnusedChunks(current, object))); err != nil {
+		return err
 	}
 	if object != nil {
 		return put(batch, objectKey(bucket, key), object)

@@ -136,15 +136,7 @@ func (s3a *S3ApiServer) serve(w http.ResponseWriter, r *s3Request, h handlerFunc
 	err := s3a.call(rw, r, h)
 	aborted := false
 	if err != nil {
-		var apiErr *s3Error
-		known := errors.As(err, &apiErr)
-		if !known {
-			apiErr = errInternalError
-		}
-		// Log what the client is not told, unless the client is gone.
-		if (!known || err != error(apiErr)) && r.Context().Err() == nil {
-			s3a.log.Error("request failed", "request_id", r.ID, "error", err)
-		}
+		apiErr := s3a.clientError(r, err)
 		// Once part of an object is sent, an XML error would be taken for
 		// object data. Dropping the connection is how the client finds out.
 		aborted = rw.status != 0
@@ -174,6 +166,20 @@ func (s3a *S3ApiServer) serve(w http.ResponseWriter, r *s3Request, h handlerFunc
 	if aborted {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+// clientError returns what to tell the client about an error. The rest is logged,
+// unless the client is gone.
+func (s3a *S3ApiServer) clientError(r *s3Request, err error) *s3Error {
+	var apiErr *s3Error
+	known := errors.As(err, &apiErr)
+	if !known {
+		apiErr = errInternalError
+	}
+	if (!known || err != error(apiErr)) && r.Context().Err() == nil {
+		s3a.log.Error("request failed", "request_id", r.ID, "error", err)
+	}
+	return apiErr
 }
 
 // call validates and authenticates the request and runs its handler. A panic is

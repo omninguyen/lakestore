@@ -55,7 +55,7 @@ func (g *testGateway) send(t *testing.T, method, uri, data string, headers ...st
 // checkPut checks the S3 error code of a response, empty for success.
 func checkPut(t *testing.T, name string, resp *http.Response, body, code string) {
 	t.Helper()
-	var got errorResponse
+	var got struct{ Code string } // empty in other documents
 	if body != "" {
 		if err := xml.Unmarshal([]byte(body), &got); err != nil {
 			t.Errorf("%s: %q: %v", name, body, err)
@@ -239,7 +239,7 @@ func TestPutObjectRefused(t *testing.T) {
 		{"public", false, "AccessControlListNotSupported", []string{"x-amz-acl", "public-read"}},
 		{"grant", false, "AccessControlListNotSupported", []string{"x-amz-grant-read", "id=1"}},
 		{"storage class", false, "InvalidStorageClass", []string{"x-amz-storage-class", "GLACIER"}},
-		{"copy", false, "NotImplemented", []string{"x-amz-copy-source", "/bkt/key"}},
+		{"condition of a copy", false, "NotImplemented", []string{"x-amz-copy-source-if-match", "*"}},
 		{"encryption", false, "NotImplemented", []string{"x-amz-server-side-encryption", "AES256"}},
 		{"tags", false, "NotImplemented", []string{"x-amz-tagging", "a=b"}},
 		{"object lock", false, "NotImplemented", []string{"x-amz-object-lock-mode", "GOVERNANCE"}},

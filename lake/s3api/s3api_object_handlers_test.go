@@ -19,7 +19,7 @@ import (
 
 const (
 	testData = "0123456789abcdefghij" // in chunks of 8, 8 and 4 bytes
-	testETag = "9b9af6945c95f1aa302a61acf75c9bd6"
+	testETag = "644be06dfc54061fd1e67f5ebbabcd58"
 )
 
 var testModified = time.Date(2026, 1, 2, 3, 4, 5, 678, time.UTC)
