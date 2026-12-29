@@ -314,6 +314,10 @@ func testTables(t *testing.T, s s3api.MetadataStore) {
 	if err := s.DeleteNamespace(ctx, "tables", "sales"); err != nil {
 		t.Errorf("DeleteNamespace without tables: %v", err)
 	}
+	if err := s.DiscardDeletedTables(ctx); err != nil {
+		t.Error(err)
+	}
+	checkGarbage(t, s, "metadata", "first metadata")
 }
 
 // testUpdateTable changes tables/sales/orders and undoes that. There is the same
@@ -380,6 +384,8 @@ func testUpdateTable(t *testing.T, s s3api.MetadataStore, orders *s3api.TableMet
 		t.Error(err)
 	}
 
+	testMetadataFile(t, s, orders, refused)
+
 	// None of the changes at the same time is lost.
 	var wg sync.WaitGroup
 	for range 10 {
@@ -394,6 +400,54 @@ func testUpdateTable(t *testing.T, s s3api.MetadataStore, orders *s3api.TableMet
 	wg.Wait()
 	orders.MetadataLocation += strings.Repeat("+", 50)
 	checkTable(t, s, "tables", orders)
+}
+
+// testMetadataFile adds files to the bucket of tables/sales/orders together with
+// changes to the table.
+func testMetadataFile(t *testing.T, s s3api.MetadataStore, orders *s3api.TableMetadata, refused error) {
+	ctx := t.Context()
+	file := NewObject("metadata")
+	set := func(location string, err error) func(*s3api.TableMetadata) error {
+		return func(table *s3api.TableMetadata) error {
+			table.MetadataLocation, table.MetadataFile = location, file
+			return err
+		}
+	}
+	location := "s3://" + orders.Bucket + "/metadata/ả.metadata.json"
+	if err := s.UpdateTable(ctx, "tables", "sales", "orders", set(location, refused)); !errors.Is(err, refused) {
+		t.Errorf("UpdateTable: %v", err)
+	}
+	if got, err := s.GetObject(ctx, orders.Bucket, "metadata/ả.metadata.json"); !errors.Is(err, s3api.ErrNoSuchKey) {
+		t.Errorf("the file of a change that was refused is there: %v, %v", got, err)
+	}
+	if err := s.UpdateTable(ctx, "tables", "sales", "orders", set(location, nil)); err != nil {
+		t.Fatal(err)
+	}
+	orders.MetadataLocation = location
+	checkTable(t, s, "tables", orders)
+	if got, err := s.GetObject(ctx, orders.Bucket, "metadata/ả.metadata.json"); err != nil || !reflect.DeepEqual(got, file) {
+		t.Errorf("the file is %+v, %v; want %+v", got, err, file)
+	}
+
+	table := newTable("sales", "with_file", 7)
+	table.MetadataLocation, table.MetadataFile = "s3://"+table.Bucket+"/a.metadata.json", NewObject("first metadata")
+	if err := s.CreateTable(ctx, "tables", table); err != nil {
+		t.Fatal(err)
+	}
+	again := newTable("sales", "with_file", 8)
+	again.MetadataLocation, again.MetadataFile = "s3://"+again.Bucket+"/a.metadata.json", file
+	if err := s.CreateTable(ctx, "tables", again); !errors.Is(err, s3api.ErrTableExists) {
+		t.Errorf("CreateTable again: %v", err)
+	}
+	if got, err := s.GetObject(ctx, table.Bucket, "a.metadata.json"); err != nil || !reflect.DeepEqual(got, table.MetadataFile) {
+		t.Errorf("the file of a new table is %+v, %v; want %+v", got, err, table.MetadataFile)
+	}
+	if err := s.DeleteTable(ctx, "tables", "sales", "with_file", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetObject(ctx, table.Bucket, "a.metadata.json"); !errors.Is(err, s3api.ErrNoSuchBucket) {
+		t.Errorf("the file of a deleted table: %v, %v", got, err)
+	}
 }
 
 // testListTables compares lists with those of a simple search.

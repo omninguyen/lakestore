@@ -196,10 +196,18 @@ func (s *memoryStore) CreateTable(_ context.Context, bucket string, table *Table
 		return ErrTableExists
 	}
 	table.NamespaceID = namespace.ID
-	s.tables[id] = table
 	s.buckets[table.Bucket] = make(map[string]*ObjectMetadata)
 	s.created[table.Bucket] = table.Created
+	s.putTable(id, *table)
 	return nil
+}
+
+func (s *memoryStore) putTable(id [3]string, table TableMetadata) {
+	if table.MetadataFile != nil {
+		s.buckets[table.Bucket][table.MetadataKey()] = table.MetadataFile
+		table.MetadataFile = nil
+	}
+	s.tables[id] = &table
 }
 
 func (s *memoryStore) GetTable(_ context.Context, bucket, namespace, name string) (*TableMetadata, error) {
@@ -275,7 +283,7 @@ func (s *memoryStore) UpdateTable(_ context.Context, bucket, namespace, name str
 		changed.NamespaceID = target.ID
 		delete(s.tables, from)
 	}
-	s.tables[to] = &changed
+	s.putTable(to, changed)
 	return nil
 }
 
@@ -677,6 +685,30 @@ func TestOpenedStoreRejectsInvalidMetadata(t *testing.T) {
 			if err := s.UpdateTable(ctx, "lake", "sales", name, func(table *TableMetadata) error { table.Name = "orders"; return nil }); err != nil {
 				t.Error(err)
 			}
+		}
+	}
+	for _, tt := range []struct {
+		location string
+		size     int64
+		ok       bool
+	}{
+		{"s3://a--table-s3/a.metadata.json", 3, true},
+		{"s3://a--table-s3/a.metadata.json", 2, false},
+		{"s3://a--table-s3/../a.metadata.json", 3, false},
+		{"s3://b--table-s3/a.metadata.json", 3, false},
+	} {
+		file := &ObjectMetadata{Size: tt.size, Chunks: object.Chunks}
+		err := s.UpdateTable(ctx, "lake", "sales", "orders", func(table *TableMetadata) error {
+			table.MetadataLocation, table.MetadataFile = tt.location, file
+			return nil
+		})
+		if (err == nil) != tt.ok {
+			t.Errorf("UpdateTable with a file at %s: %v", tt.location, err)
+		}
+		_ = s.DeleteTable(ctx, "lake", "sales", "new", nil)
+		err = s.CreateTable(ctx, "lake", &TableMetadata{Namespace: "sales", Name: "new", Bucket: "a--table-s3", MetadataLocation: tt.location, MetadataFile: file})
+		if (err == nil) != tt.ok {
+			t.Errorf("CreateTable with a file at %s: %v", tt.location, err)
 		}
 	}
 	for size, ok := range map[int64]bool{2: false, 3: true} {

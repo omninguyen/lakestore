@@ -100,7 +100,16 @@ func (s3a *S3ApiServer) checkWrite(r *s3Request, check func(current *ObjectMetad
 
 // putStored adds the object with this data, which is discarded if that fails.
 func (s3a *S3ApiServer) putStored(r *s3Request, data *PartMetadata, headers, userMetadata map[string]string, check func(current *ObjectMetadata) error) error {
-	err := s3a.metadata.PutObject(r.Context(), r.Bucket, r.Key, &ObjectMetadata{
+	err := s3a.metadata.PutObject(r.Context(), r.Bucket, r.Key, data.object(headers, userMetadata), check)
+	if err != nil {
+		s3a.discardRefused(r, data.Chunks, err)
+	}
+	return err
+}
+
+// object returns an object with this data.
+func (data *PartMetadata) object(headers, userMetadata map[string]string) *ObjectMetadata {
+	return &ObjectMetadata{
 		Size:         data.Size,
 		ETag:         data.ETag,
 		LastModified: data.LastModified,
@@ -108,11 +117,7 @@ func (s3a *S3ApiServer) putStored(r *s3Request, data *PartMetadata, headers, use
 		UserMetadata: userMetadata,
 		Checksum:     data.Checksum,
 		Chunks:       data.Chunks,
-	}, check)
-	if err != nil {
-		s3a.discardRefused(r, data.Chunks, err)
 	}
-	return err
 }
 
 // uploadedData is the data in a request, and what the client says about it.

@@ -35,6 +35,8 @@ func (s3a *S3ApiServer) addIcebergRoutes(router *mux.Router) {
 		{http.MethodHead, "/v1/{prefix}/namespaces/{namespace}", opGetNamespace, s3a.IcebergNamespaceExistsHandler},
 		{http.MethodDelete, "/v1/{prefix}/namespaces/{namespace}", opDeleteNamespace, s3a.IcebergDropNamespaceHandler},
 		{http.MethodGet, "/v1/{prefix}/namespaces/{namespace}/tables", opListTables, s3a.IcebergListTablesHandler},
+		{http.MethodPost, "/v1/{prefix}/namespaces/{namespace}/tables", opCreateTable, s3a.IcebergCreateTableHandler},
+		{http.MethodGet, "/v1/{prefix}/namespaces/{namespace}/tables/{table}", opGetTable, s3a.IcebergLoadTableHandler},
 		{http.MethodHead, "/v1/{prefix}/namespaces/{namespace}/tables/{table}", opGetTable, s3a.IcebergTableExistsHandler},
 		{http.MethodDelete, "/v1/{prefix}/namespaces/{namespace}/tables/{table}", opDeleteTable, s3a.IcebergDropTableHandler},
 		{http.MethodPost, "/v1/{prefix}/tables/rename", opRenameTable, s3a.IcebergRenameTableHandler},

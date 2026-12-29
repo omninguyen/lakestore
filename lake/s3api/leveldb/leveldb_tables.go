@@ -164,6 +164,9 @@ func (s *store) CreateTable(ctx context.Context, bucket string, table *s3api.Tab
 	if err := put(batch, bucketKey(table.Bucket), s3api.BucketMetadata{Created: table.Created}); err != nil {
 		return err
 	}
+	if err := putMetadataFile(batch, table); err != nil {
+		return err
+	}
 	return s.db.Write(batch, durable)
 }
 
@@ -261,7 +264,19 @@ func (s *store) UpdateTable(ctx context.Context, bucket, namespace, name string,
 	if err := put(batch, tableKey(bucket, table.Namespace, table.Name), table); err != nil {
 		return err
 	}
+	if err := putMetadataFile(batch, table); err != nil {
+		return err
+	}
 	return s.db.Write(batch, durable)
+}
+
+// putMetadataFile adds the new metadata file of a table, if there is one. As long
+// as the table is locked, its bucket stays.
+func putMetadataFile(batch *leveldb.Batch, table *s3api.TableMetadata) error {
+	if table.MetadataFile == nil {
+		return nil
+	}
+	return put(batch, objectKey(table.Bucket, table.MetadataKey()), table.MetadataFile)
 }
 
 // checkNewTable returns an error if there cannot be a new table with the name of

@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -346,6 +347,9 @@ type TableMetadata struct {
 	// MetadataLocation is the file that says what is in the table, empty until
 	// the first one is written.
 	MetadataLocation string `json:"metadataLocation,omitempty"`
+	// MetadataFile is only for writing: if it is not nil, the store also adds it to
+	// the bucket, as the file at MetadataLocation. There is nothing there yet.
+	MetadataFile *ObjectMetadata `json:"-"`
 }
 
 // TablesQuery selects tables in a table bucket.
@@ -446,6 +450,9 @@ func (s checkedStore) CreateTable(ctx context.Context, bucket string, table *Tab
 	if !validBucketName(table.Bucket) || !IsTableStorage(table.Bucket) {
 		return errInvalidBucketName
 	}
+	if err := table.checkMetadataFile(); err != nil {
+		return err
+	}
 	return s.MetadataStore.CreateTable(ctx, bucket, table)
 }
 
@@ -454,8 +461,21 @@ func (s checkedStore) UpdateTable(ctx context.Context, bucket, namespace, name s
 		if err := update(table); err != nil {
 			return err
 		}
+		if err := table.checkMetadataFile(); err != nil {
+			return err
+		}
 		return checkTableNames(table.Namespace, table.Name)
 	})
+}
+
+func (t *TableMetadata) checkMetadataFile() error {
+	if t.MetadataFile == nil {
+		return nil
+	}
+	if !t.isMetadataLocation(t.MetadataLocation) {
+		return fmt.Errorf("%s is not in the bucket of the table", t.MetadataLocation)
+	}
+	return cmp.Or(checkKey(t.MetadataKey()), checkChunks(t.MetadataFile.Chunks, t.MetadataFile.Size))
 }
 
 func (s checkedStore) PutObject(ctx context.Context, bucket, key string, object *ObjectMetadata, check func(current *ObjectMetadata) error) error {

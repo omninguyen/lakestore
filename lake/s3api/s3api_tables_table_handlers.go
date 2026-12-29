@@ -40,16 +40,7 @@ func (s3a *S3ApiServer) CreateTableHandler(r *s3Request) (any, error) {
 	if !tableNameFormat.MatchString(request.Name) {
 		return nil, errInvalidTable
 	}
-	now := time.Now().UTC()
-	table := &TableMetadata{
-		Namespace:    namespace,
-		Name:         request.Name,
-		ID:           newUUID(),
-		Created:      now,
-		Modified:     now,
-		VersionToken: newVersionToken(),
-		Bucket:       newUUID() + tableStorageSuffix,
-	}
+	table := newTable(namespace, request.Name)
 	if err := s3a.metadata.CreateTable(r.Context(), bucket, table); err != nil {
 		return nil, err
 	}
@@ -57,6 +48,20 @@ func (s3a *S3ApiServer) CreateTableHandler(r *s3Request) (any, error) {
 		TableARN     string `json:"tableARN"`
 		VersionToken string `json:"versionToken"`
 	}{s3a.tableARN(bucket, table.ID), table.VersionToken}, nil
+}
+
+// newTable returns a table that has no metadata file yet.
+func newTable(namespace, name string) *TableMetadata {
+	now := time.Now().UTC()
+	return &TableMetadata{
+		Namespace:    namespace,
+		Name:         name,
+		ID:           newUUID(),
+		Created:      now,
+		Modified:     now,
+		VersionToken: newVersionToken(),
+		Bucket:       newUUID() + tableStorageSuffix,
+	}
 }
 
 func newVersionToken() string { return strings.ToLower(rand.Text()) }
@@ -151,6 +156,11 @@ func (s3a *S3ApiServer) GetTableHandler(r *s3Request) (any, error) {
 
 // warehouseLocation returns where the files of a table are.
 func (t *TableMetadata) warehouseLocation() string { return "s3://" + t.Bucket }
+
+// MetadataKey returns the key of the metadata file in the bucket of a table.
+func (t *TableMetadata) MetadataKey() string {
+	return strings.TrimPrefix(t.MetadataLocation, t.warehouseLocation()+"/")
+}
 
 // ListTablesHandler serves ListTables.
 //

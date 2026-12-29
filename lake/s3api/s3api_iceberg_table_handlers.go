@@ -1,8 +1,12 @@
 package s3api
 
 import (
+	"encoding/json"
 	"errors"
 	"strconv"
+
+	"github.com/apache/iceberg-go"
+	icebergtable "github.com/apache/iceberg-go/table"
 )
 
 // icebergTableName is the name of a table in requests and lists.
@@ -54,14 +58,100 @@ func (s3a *S3ApiServer) IcebergListTablesHandler(r *s3Request) (any, error) {
 	return result, nil
 }
 
-// IcebergTableExistsHandler serves tableExists.
-func (s3a *S3ApiServer) IcebergTableExistsHandler(r *s3Request) (any, error) {
-	bucket, namespace, name, err := s3a.icebergTable(r)
+// icebergLoadTableResult is what createTable and loadTable say.
+type icebergLoadTableResult struct {
+	MetadataLocation string          `json:"metadata-location"`
+	Metadata         json.RawMessage `json:"metadata"`
+	Config           struct{}        `json:"config"`
+}
+
+// IcebergCreateTableHandler serves createTable. Unlike CreateTable of S3 Tables,
+// it also writes the first metadata file.
+func (s3a *S3ApiServer) IcebergCreateTableHandler(r *s3Request) (any, error) {
+	bucket, namespace, err := s3a.icebergNamespace(r)
 	if err != nil {
 		return nil, err
 	}
-	_, err = s3a.metadata.GetTable(r.Context(), bucket, namespace, name)
-	return nil, noSuchTable(err)
+	var request struct {
+		Name          string                         `json:"name"`
+		Location      string                         `json:"location"`
+		Schema        *iceberg.Schema                `json:"schema"`
+		PartitionSpec *iceberg.UnboundPartitionSpec  `json:"partition-spec"`
+		WriteOrder    *icebergtable.UnboundSortOrder `json:"write-order"`
+		StageCreate   bool                           `json:"stage-create"`
+		Properties    iceberg.Properties             `json:"properties"`
+	}
+	if err := r.parseIcebergBody(&request); err != nil {
+		return nil, err
+	}
+	switch {
+	case !tableNameFormat.MatchString(request.Name):
+		return nil, errInvalidTable
+	case request.StageCreate:
+		return nil, badRequest("stage-create is not supported: create the table first, then write to it.")
+	case request.Location != "":
+		return nil, badRequest("location is not supported: S3 Tables chooses where the files of a table are.")
+	case request.Schema == nil:
+		return nil, badRequest("A table must have a schema.")
+	}
+	partitionSpec, writeOrder := iceberg.UnpartitionedSpec, icebergtable.UnsortedSortOrder
+	if request.PartitionSpec != nil {
+		partitionSpec = &request.PartitionSpec.PartitionSpec
+	}
+	if request.WriteOrder != nil {
+		writeOrder = request.WriteOrder.SortOrder
+	}
+	table := newTable(namespace, request.Name)
+	metadata, err := icebergtable.NewMetadata(request.Schema, partitionSpec, writeOrder, table.warehouseLocation(), request.Properties)
+	if err != nil {
+		return nil, badRequest("The table is not valid: " + err.Error())
+	}
+	data, err := marshalMetadata(metadata)
+	if err != nil {
+		return nil, err
+	}
+	if err := s3a.newMetadataFile(r, table, 0, data); err != nil {
+		return nil, err
+	}
+	if err := s3a.metadata.CreateTable(r.Context(), bucket, table); err != nil {
+		s3a.discardRefused(r, table.MetadataFile.Chunks, err)
+		return nil, err
+	}
+	return icebergLoadTableResult{MetadataLocation: table.MetadataLocation, Metadata: data}, nil
+}
+
+// getIcebergTable returns the table that a request is for. One that has no
+// metadata file yet does not exist for clients of Iceberg.
+func (s3a *S3ApiServer) getIcebergTable(r *s3Request) (bucket string, table *TableMetadata, err error) {
+	bucket, namespace, name, err := s3a.icebergTable(r)
+	if err != nil {
+		return "", nil, err
+	}
+	table, err = s3a.metadata.GetTable(r.Context(), bucket, namespace, name)
+	if err == nil && table.MetadataLocation == "" {
+		err = ErrNoSuchTable
+	}
+	return bucket, table, noSuchTable(err)
+}
+
+// IcebergLoadTableHandler serves loadTable. Clients get the metadata file as it is,
+// also if they ask only for the snapshots with a name.
+func (s3a *S3ApiServer) IcebergLoadTableHandler(r *s3Request) (any, error) {
+	_, table, err := s3a.getIcebergTable(r)
+	if err != nil {
+		return nil, err
+	}
+	data, err := s3a.readMetadataFile(r, table)
+	if err != nil {
+		return nil, err
+	}
+	return icebergLoadTableResult{MetadataLocation: table.MetadataLocation, Metadata: data}, nil
+}
+
+// IcebergTableExistsHandler serves tableExists.
+func (s3a *S3ApiServer) IcebergTableExistsHandler(r *s3Request) (any, error) {
+	_, _, err := s3a.getIcebergTable(r)
+	return nil, err
 }
 
 // IcebergDropTableHandler serves dropTable. As the files of a table always go with
