@@ -20,19 +20,27 @@ const (
 	opCopyObject              operation = "CopyObject"
 	opCreateBucket            operation = "CreateBucket"
 	opCreateMultipartUpload   operation = "CreateMultipartUpload"
+	opCreateNamespace         operation = "CreateNamespace"
+	opCreateTableBucket       operation = "CreateTableBucket"
 	opDeleteBucket            operation = "DeleteBucket"
+	opDeleteNamespace         operation = "DeleteNamespace"
 	opDeleteObject            operation = "DeleteObject"
 	opDeleteObjects           operation = "DeleteObjects"
+	opDeleteTableBucket       operation = "DeleteTableBucket"
 	opGetBucketLocation       operation = "GetBucketLocation"
+	opGetNamespace            operation = "GetNamespace"
 	opGetObject               operation = "GetObject"
 	opGetObjectTagging        operation = "GetObjectTagging"
+	opGetTableBucket          operation = "GetTableBucket"
 	opHeadBucket              operation = "HeadBucket"
 	opHeadObject              operation = "HeadObject"
 	opListBuckets             operation = "ListBuckets"
 	opListMultipartUploads    operation = "ListMultipartUploads"
+	opListNamespaces          operation = "ListNamespaces"
 	opListObjects             operation = "ListObjects"
 	opListObjectsV2           operation = "ListObjectsV2"
 	opListParts               operation = "ListParts"
+	opListTableBuckets        operation = "ListTableBuckets"
 	opPutObject               operation = "PutObject"
 	opUploadPart              operation = "UploadPart"
 	opUploadPartCopy          operation = "UploadPartCopy"
@@ -43,12 +51,14 @@ const (
 type s3Request struct {
 	*http.Request
 	ID       string
+	Service  string    // that the request is for, as in its signature
 	Op       operation // empty if the operation is not implemented
-	Bucket   string    // empty if no route matched
+	Bucket   string    // empty if no route matched, or for S3 Tables
 	Key      string
 	Identity *Identity // nil if authentication is off
 
 	signature *signatureV4 // nil if authentication is off
+	body      []byte       // for S3 Tables
 }
 
 // handlerFunc serves one S3 operation. If it returns an error before writing
@@ -140,7 +150,7 @@ func exactQueries(names ...string) mux.MatcherFunc {
 // objectPath matches any object key, including one with line breaks.
 const objectPath = "/{object:(?s).+}"
 
-// newRouter registers the S3 routes. The first match wins, so routes with a
+// newRouter registers the routes of S3 and S3 Tables. The first match wins, so routes with a
 // query or a header must come before the plain route for the same method and
 // path.
 func (s3a *S3ApiServer) newRouter() *mux.Router {
@@ -154,6 +164,7 @@ func (s3a *S3ApiServer) newRouter() *mux.Router {
 	router.NotFoundHandler = notImplemented
 	router.MethodNotAllowedHandler = notImplemented
 
+	s3a.addTablesRoutes(router.MatcherFunc(forTables).Subrouter())
 	router.Methods(http.MethodGet).Path("/").Handler(s3a.handle(opListBuckets, s3a.ListBucketsHandler))
 	bucket := router.PathPrefix("/{bucket}").Subrouter()
 	for _, name := range readObjectOtherQueries {

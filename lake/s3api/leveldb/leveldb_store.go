@@ -53,7 +53,9 @@ type store struct {
 	// Creating and deleting a bucket excludes all writes to it, too. These are
 	// always locked before those of keys.
 	buckets [1024]sync.RWMutex
-	seed    maphash.Seed
+	// Writes to table buckets lock only one of these.
+	tableBuckets [64]sync.Mutex
+	seed         maphash.Seed
 }
 
 // LevelDB does not wait for the disk by default.

@@ -50,7 +50,7 @@ func TestAuthenticateAWSExamples(t *testing.T) {
 	presigned.Host = "examplebucket.s3.amazonaws.com"
 
 	for name, r := range map[string]*http.Request{"header": header, "presigned": presigned} {
-		if id, _, err := testIAM(t).authenticate(r, now); err != nil || id.Name != "alice" {
+		if id, _, err := testIAM(t).authenticate(r, s3Service, r.Header.Get("X-Amz-Content-Sha256"), now); err != nil || id.Name != "alice" {
 			t.Errorf("%s: identity %v, error %v", name, id, err)
 		}
 	}
@@ -255,7 +255,7 @@ func TestAuthenticateRejects(t *testing.T) {
 	}
 	iam := testIAM(t)
 	for _, tt := range tests {
-		id, _, err := iam.authenticate(tt.r, now)
+		id, _, err := iam.authenticate(tt.r, s3Service, tt.r.Header.Get("X-Amz-Content-Sha256"), now)
 		if tt.want == "" {
 			if err != nil || id == nil || id.Name != "alice" {
 				t.Errorf("%s: identity %v, error %v", tt.name, id, err)
@@ -283,7 +283,7 @@ func TestAuthenticateDateHeader(t *testing.T) {
 		payloadHash:   emptySHA256,
 	}
 	r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+testAccessKey+"/"+sig.scope.String()+", SignedHeaders=date;host;x-amz-content-sha256, Signature="+sig.compute(r, testSecretKey))
-	if id, _, err := iam.authenticate(r, now); err != nil || id.Name != "alice" {
+	if id, _, err := iam.authenticate(r, s3Service, r.Header.Get("X-Amz-Content-Sha256"), now); err != nil || id.Name != "alice" {
 		t.Errorf("identity %v, error %v", id, err)
 	}
 }

@@ -3,6 +3,7 @@
 package s3api
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -28,6 +29,7 @@ type Options struct {
 	Addr         string // address to listen on
 	ConfigPath   string // identity file; empty turns authentication off
 	Region       string // region that clients must sign requests for
+	AccountID    string // 12 digits that own the table buckets; defaults to zeros
 	MetadataPath string // metadata configuration, see OpenMetadataStore
 	Master       string // host:port of the SeaweedFS master
 }
@@ -35,6 +37,10 @@ type Options struct {
 // Run serves the S3 API until ctx is cancelled, then lets requests in flight
 // finish.
 func Run(ctx context.Context, log *slog.Logger, opts Options) error {
+	accountID := cmp.Or(opts.AccountID, defaultAccountID)
+	if !accountIDFormat.MatchString(accountID) {
+		return fmt.Errorf("the account ID %q does not have 12 digits", accountID)
+	}
 	var iam *IdentityAccessManagement
 	if opts.ConfigPath != "" {
 		var err error
@@ -63,7 +69,7 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 		return err
 	}
 	defer store.Close()
-	s3a := &S3ApiServer{log: log, iam: iam, region: opts.Region, metadata: store, volumes: newVolumeClient(opts.Master)}
+	s3a := &S3ApiServer{log: log, iam: iam, region: opts.Region, accountID: accountID, metadata: store, volumes: newVolumeClient(opts.Master)}
 	// The store must stay open until the background work has stopped.
 	background, stop := context.WithCancel(context.WithoutCancel(ctx))
 	var wg sync.WaitGroup
@@ -105,11 +111,12 @@ func serve(ctx context.Context, log *slog.Logger, ln net.Listener, handler http.
 
 // S3ApiServer holds what the S3 handlers share.
 type S3ApiServer struct {
-	log      *slog.Logger
-	iam      *IdentityAccessManagement // nil turns authentication off
-	region   string
-	metadata MetadataStore
-	volumes  *volumeClient
+	log       *slog.Logger
+	iam       *IdentityAccessManagement // nil turns authentication off
+	region    string
+	accountID string
+	metadata  MetadataStore
+	volumes   *volumeClient
 }
 
 // handle turns h into the HTTP handler for a route: it gives the request an
@@ -121,6 +128,7 @@ func (s3a *S3ApiServer) handle(op operation, h handlerFunc) http.Handler {
 		s3a.serve(w, &s3Request{
 			Request: r,
 			ID:      newRequestID(),
+			Service: s3Service,
 			Op:      op,
 			Bucket:  vars["bucket"],
 			Key:     vars["object"],
@@ -140,7 +148,11 @@ func (s3a *S3ApiServer) serve(w http.ResponseWriter, r *s3Request, h handlerFunc
 		// Once part of an object is sent, an XML error would be taken for
 		// object data. Dropping the connection is how the client finds out.
 		aborted = rw.status != 0
-		if !aborted {
+		switch {
+		case aborted:
+		case r.Service == tablesService:
+			writeTablesError(rw, apiErr)
+		default:
 			writeError(rw, r, apiErr)
 		}
 	}
@@ -194,8 +206,13 @@ func (s3a *S3ApiServer) call(w http.ResponseWriter, r *s3Request, h handlerFunc)
 	if err := r.validate(); err != nil {
 		return err
 	}
+	if r.Service == tablesService {
+		if err := r.readTablesBody(w); err != nil {
+			return err
+		}
+	}
 	if s3a.iam != nil {
-		if r.Identity, r.signature, err = s3a.iam.authenticate(r.Request, time.Now()); err != nil {
+		if r.Identity, r.signature, err = s3a.iam.authenticate(r.Request, r.Service, r.payloadHash(), time.Now()); err != nil {
 			return err
 		}
 	}

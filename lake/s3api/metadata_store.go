@@ -39,6 +39,32 @@ type MetadataStore interface {
 	//
 	// After any other error, uploads and the bucket may have been removed.
 	DeleteBucket(ctx context.Context, bucket string) error
+	// CreateTableBucket adds a table bucket of S3 Tables. These are not among the
+	// buckets above, which can have the same names. It returns
+	// ErrTableBucketExists if there is a table bucket with this name.
+	CreateTableBucket(ctx context.Context, bucket *TableBucketMetadata) error
+	// GetTableBucket returns ErrNoSuchTableBucket if there is no such table
+	// bucket.
+	GetTableBucket(ctx context.Context, name string) (*TableBucketMetadata, error)
+	// ListTableBuckets is for table buckets what ListBuckets is for buckets.
+	ListTableBuckets(ctx context.Context, prefix, after string, limit int) ([]*TableBucketMetadata, error)
+	// DeleteTableBucket returns ErrTableBucketNotEmpty if there are namespaces, and
+	// ErrNoSuchTableBucket if there is no such table bucket.
+	DeleteTableBucket(ctx context.Context, name string) error
+
+	// CreateNamespace adds a namespace to a table bucket. It returns
+	// ErrNamespaceExists if there is one with this name, and
+	// ErrNoSuchTableBucket if there is no such table bucket.
+	CreateNamespace(ctx context.Context, bucket string, namespace *NamespaceMetadata) error
+	// GetNamespace returns ErrNoSuchTableBucket or ErrNoSuchNamespace if there is
+	// no such namespace.
+	GetNamespace(ctx context.Context, bucket, name string) (*NamespaceMetadata, error)
+	// ListNamespaces returns the namespaces of a table bucket like ListBuckets. It
+	// returns ErrNoSuchTableBucket if there is no such table bucket.
+	ListNamespaces(ctx context.Context, bucket, prefix, after string, limit int) ([]*NamespaceMetadata, error)
+	// DeleteNamespace returns the errors of GetNamespace.
+	DeleteNamespace(ctx context.Context, bucket, name string) error
+
 	// PutObject adds an object, or replaces the one with the same key. It
 	// returns ErrNoSuchBucket if there is no such bucket.
 	//
@@ -258,6 +284,22 @@ type BucketMetadata struct {
 	Created time.Time `json:"created"`
 }
 
+// TableBucketMetadata is what the gateway knows about a table bucket, stored as
+// JSON too.
+type TableBucketMetadata struct {
+	Name    string    `json:"-"` // set by the store
+	ID      string    `json:"id"`
+	Created time.Time `json:"created"`
+}
+
+// NamespaceMetadata is what the gateway knows about a namespace in a table bucket,
+// stored as JSON too.
+type NamespaceMetadata struct {
+	Name    string    `json:"-"` // set by the store
+	ID      string    `json:"id"`
+	Created time.Time `json:"created"`
+}
+
 // OpenStoreFunc opens a metadata store. Its argument is the section of the
 // metadata configuration for this kind of database, or nil if there is none.
 type OpenStoreFunc func(config json.RawMessage) (MetadataStore, error)
@@ -313,6 +355,20 @@ func (s checkedStore) CreateBucket(ctx context.Context, bucket string) error {
 		return errInvalidBucketName
 	}
 	return s.MetadataStore.CreateBucket(ctx, bucket)
+}
+
+func (s checkedStore) CreateTableBucket(ctx context.Context, bucket *TableBucketMetadata) error {
+	if err := checkTableBucketName(bucket.Name); err != nil {
+		return err
+	}
+	return s.MetadataStore.CreateTableBucket(ctx, bucket)
+}
+
+func (s checkedStore) CreateNamespace(ctx context.Context, bucket string, namespace *NamespaceMetadata) error {
+	if err := checkNamespace(namespace.Name); err != nil {
+		return err
+	}
+	return s.MetadataStore.CreateNamespace(ctx, bucket, namespace)
 }
 
 func (s checkedStore) PutObject(ctx context.Context, bucket, key string, object *ObjectMetadata, check func(current *ObjectMetadata) error) error {
