@@ -2,8 +2,10 @@ package s3api
 
 import (
 	"bytes"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -11,6 +13,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -333,6 +337,186 @@ func TestTableStorage(t *testing.T) {
 	}
 }
 
+func TestRenameTable(t *testing.T) {
+	g := newTablesGateway(t)
+	path := g.createNamespace(t, "lake", "sales")
+	if err := g.store.CreateNamespace(t.Context(), "lake", &NamespaceMetadata{Name: "eu", ID: "id-of-eu"}); err != nil {
+		t.Fatal(err)
+	}
+	g.createTable(t, "lake", "sales", "customers")
+	table := g.createTable(t, "lake", "sales", "orders")
+	in := map[string]string{"sales": path, "eu": url.PathEscape(testTableBucketARN("lake")) + "/eu"}
+	for _, tt := range []struct{ from, body, code, to string }{
+		{"sales.orders", `{}`, "BadRequestException", ""},
+		{"sales.orders", `{"versionToken": "token-of-orders"}`, "BadRequestException", ""},
+		{"sales.orders", `{"newName": "Orders"}`, "BadRequestException", ""},
+		{"sales.orders", `{"newNamespaceName": "e/u"}`, "BadRequestException", ""},
+		{"sales.orders", `{"newName": "customers"}`, "ConflictException", ""},
+		{"sales.orders", `{"newName": "orders"}`, "ConflictException", ""},
+		{"sales.orders", `{"newNamespaceName": "sales"}`, "ConflictException", ""},
+		{"sales.orders", `{"newName": "orders2", "versionToken": "other"}`, "ConflictException", ""},
+		{"sales.orders", `{"newNamespaceName": "missing"}`, "NotFoundException", ""},
+		{"sales.missing", `{"newName": "orders2"}`, "NotFoundException", ""},
+		{"sales.Orders", `{"newName": "orders2"}`, "BadRequestException", ""},
+		{"sales.orders", `{"newName": "orders2", "versionToken": "token-of-orders"}`, "", "sales.orders2"},
+		{"sales.orders", `{"newName": "orders3"}`, "NotFoundException", ""},
+		{"sales.orders2", `{"newNamespaceName": "eu"}`, "", "eu.orders2"},
+		{"eu.orders2", `{"newNamespaceName": "sales", "newName": "orders"}`, "", "sales.orders"},
+	} {
+		before, err := g.store.GetTableByID(t.Context(), "lake", table.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		namespace, name, _ := strings.Cut(tt.from, ".")
+		resp, body := g.tables(t, "PUT", "/tables/"+in[namespace]+"/"+name+"/rename", tt.body)
+		checkTables(t, tt.from+" "+tt.body, resp, body, tt.code, nil)
+		after, err := g.store.GetTableByID(t.Context(), "lake", table.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tt.code != "" {
+			if *after != *before {
+				t.Errorf("%s %s changed the table to %+v", tt.from, tt.body, after)
+			}
+			continue
+		}
+		if after.VersionToken == before.VersionToken || time.Since(after.Modified) > time.Minute {
+			t.Errorf("%s %s made no new version: %+v", tt.from, tt.body, after)
+		}
+		want := *before
+		want.Namespace, want.Name, _ = strings.Cut(tt.to, ".")
+		want.NamespaceID, want.VersionToken, want.Modified = "id-of-"+want.Namespace, after.VersionToken, after.Modified
+		if *after != want {
+			t.Errorf("%s %s: got %+v, want %+v", tt.from, tt.body, after, want)
+		}
+	}
+}
+
+func TestTableMetadataLocation(t *testing.T) {
+	g := newTablesGateway(t)
+	path := g.createNamespace(t, "lake", "sales") + "/orders/metadata-location"
+	g.createTable(t, "lake", "sales", "orders")
+	type location struct{ MetadataLocation, VersionToken, WarehouseLocation string }
+	get := func() (got location) {
+		t.Helper()
+		resp, body := g.tables(t, "GET", "/tables/"+path, "")
+		checkTables(t, "get", resp, body, "", &got)
+		if strings.Contains(body, `"metadataLocation":""`) {
+			t.Errorf("empty location: %s", body)
+		}
+		return got
+	}
+	if got := get(); got != (location{"", "token-of-orders", "s3://orders--table-s3"}) {
+		t.Errorf("a new table has %+v", got)
+	}
+
+	const warehouse = "s3://orders--table-s3"
+	long := warehouse + "/" + strings.Repeat("a", maxMetadataLocation)
+	for _, tt := range []struct {
+		location, token string // the token is the current one if it is empty
+		code            string
+	}{
+		{warehouse + "/metadata/0.metadata.json", "other", "ConflictException"},
+		{warehouse + "/metadata/0.metadata.json", "", ""},
+		{warehouse + "/metadata/1.metadata.json", "token-of-orders", "ConflictException"},
+		{warehouse + "/metadata/ả 1.metadata.json.gz", "", ""},
+		{warehouse + "/metadata/ả 1.metadata.json.gz", "", ""}, // the same one again
+		{warehouse + "/metadata/1.gz.metadata.json", "", ""},
+		{long[:maxMetadataLocation-len(".metadata.json")] + ".metadata.json", "", ""},
+		{long[:maxMetadataLocation-len(".metadata.json")+1] + ".metadata.json", "", "BadRequestException"},
+		{warehouse + "/metadata/1.metadata.json.zst", "", "BadRequestException"},
+		{warehouse + "/metadata/1.json", "", "BadRequestException"},
+		{warehouse + ".metadata.json", "", "BadRequestException"},
+		{warehouse + "2/1.metadata.json", "", "BadRequestException"},
+		{"s3a://orders--table-s3/1.metadata.json", "", "BadRequestException"},
+		{"s3://bkt/1.metadata.json", "", "BadRequestException"},
+		{"", "", "BadRequestException"},
+	} {
+		before := get()
+		token := tt.token
+		if token == "" {
+			token = before.VersionToken
+		}
+		body, err := json.Marshal(map[string]string{"metadataLocation": tt.location, "versionToken": token})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			MetadataLocation, Name, TableARN, VersionToken string
+			Namespace                                      []string
+		}
+		resp, got := g.tables(t, "PUT", "/tables/"+path, string(body))
+		checkTables(t, tt.location, resp, got, tt.code, &result)
+		after := get()
+		if tt.code != "" {
+			if after != before {
+				t.Errorf("%s: changed to %+v", tt.location, after)
+			}
+			continue
+		}
+		if after.VersionToken == before.VersionToken || after != (location{tt.location, result.VersionToken, warehouse}) {
+			t.Errorf("%s: %+v", tt.location, after)
+		}
+		if result.MetadataLocation != tt.location || result.Name != "orders" || !slices.Equal(result.Namespace, []string{"sales"}) || result.TableARN != testTableBucketARN("lake")+"/table/id-of-orders" {
+			t.Errorf("%s: %s", tt.location, got)
+		}
+		if table, _ := g.store.GetTable(t.Context(), "lake", "sales", "orders"); time.Since(table.Modified) > time.Minute || !table.Created.Equal(testModified) {
+			t.Errorf("%s: table %+v", tt.location, table)
+		}
+	}
+
+	missing := strings.Replace(path, "orders", "missing", 1)
+	valid := `{"metadataLocation": "s3://orders--table-s3/1.metadata.json", "versionToken": "a"}`
+	for _, tt := range []struct{ method, path, body, code string }{
+		{"PUT", path, `{"metadataLocation": "s3://orders--table-s3/1.metadata.json"}`, "BadRequestException"},
+		{"PUT", missing, valid, "NotFoundException"},
+		{"GET", missing, "", "NotFoundException"},
+		{"PUT", strings.Replace(path, "orders", "Orders", 1), valid, "BadRequestException"},
+		{"GET", strings.Replace(path, "orders", "Orders", 1), "", "BadRequestException"},
+	} {
+		resp, body := g.tables(t, tt.method, "/tables/"+tt.path, tt.body)
+		checkTables(t, tt.method+" "+tt.path+" "+tt.body, resp, body, tt.code, nil)
+	}
+}
+
+// Of writers that commit to the same version of a table, one wins.
+func TestConcurrentCommits(t *testing.T) {
+	g := newTablesGateway(t)
+	g.createNamespace(t, "lake", "sales")
+	g.createTable(t, "lake", "sales", "orders")
+	arn, namespace, name := aws.String(testTableBucketARN("lake")), aws.String("sales"), aws.String("orders")
+	client := g.signedTablesClient(t)
+	var commits, conflicts atomic.Int32
+	var replaced sync.Map // by version token
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Go(func() {
+			for i := range 10 {
+				current, err := client.GetTableMetadataLocation(t.Context(), &s3tables.GetTableMetadataLocationInput{TableBucketARN: arn, Namespace: namespace, Name: name})
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				next := fmt.Sprintf("s3://orders--table-s3/%d-%d.metadata.json", w, i)
+				_, err = client.UpdateTableMetadataLocation(t.Context(), &s3tables.UpdateTableMetadataLocationInput{TableBucketARN: arn, Namespace: namespace, Name: name, VersionToken: current.VersionToken, MetadataLocation: &next})
+				if conflict := (*types.ConflictException)(nil); errors.As(err, &conflict) {
+					conflicts.Add(1)
+				} else if err != nil {
+					t.Error(err)
+				} else if _, twice := replaced.LoadOrStore(*current.VersionToken, w); twice {
+					t.Errorf("two writers replaced version %s", *current.VersionToken)
+				} else {
+					commits.Add(1)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if commits.Load() == 0 || commits.Load()+conflicts.Load() != 80 {
+		t.Errorf("%d commits, %d conflicts", commits.Load(), conflicts.Load())
+	}
+}
+
 func TestTablesSDK(t *testing.T) {
 	g := newTablesGateway(t)
 	g.createNamespace(t, "lake", "sales")
@@ -362,6 +546,23 @@ func TestTablesSDK(t *testing.T) {
 	if *byARN.Name != *name || *byARN.WarehouseLocation != *table.WarehouseLocation {
 		t.Errorf("GetTable by ARN: %+v", byARN)
 	}
+	location := *table.WarehouseLocation + "/metadata/0.metadata.json"
+	updated, err := client.UpdateTableMetadataLocation(t.Context(), &s3tables.UpdateTableMetadataLocationInput{TableBucketARN: arn, Namespace: namespace, Name: name, VersionToken: created.VersionToken, MetadataLocation: &location})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *updated.MetadataLocation != location || *updated.TableARN != *created.TableARN || *updated.Name != *name || !slices.Equal(updated.Namespace, []string{*namespace}) {
+		t.Errorf("UpdateTableMetadataLocation: %+v", updated)
+	}
+	if _, err := client.RenameTable(t.Context(), &s3tables.RenameTableInput{TableBucketARN: arn, Namespace: namespace, Name: name, NewName: aws.String("new"), VersionToken: updated.VersionToken}); err != nil {
+		t.Errorf("RenameTable: %v", err)
+	}
+	if table, err = client.GetTable(t.Context(), &s3tables.GetTableInput{TableArn: created.TableARN}); err != nil || *table.Name != "new" || *table.MetadataLocation != location {
+		t.Errorf("GetTable after the commit: %+v, %v", table, err)
+	}
+	if _, err := client.RenameTable(t.Context(), &s3tables.RenameTableInput{TableBucketARN: arn, Namespace: namespace, Name: aws.String("new"), NewName: name}); err != nil {
+		t.Errorf("RenameTable: %v", err)
+	}
 	pages := s3tables.NewListTablesPaginator(client, &s3tables.ListTablesInput{TableBucketARN: arn, MaxTables: aws.Int32(1)})
 	if _, err := client.CreateTable(t.Context(), &s3tables.CreateTableInput{TableBucketARN: arn, Namespace: namespace, Name: aws.String("customers"), Format: types.OpenTableFormatIceberg}); err != nil {
 		t.Fatal(err)
@@ -382,7 +583,7 @@ func TestTablesSDK(t *testing.T) {
 	if _, err := client.DeleteTable(t.Context(), &s3tables.DeleteTableInput{TableBucketARN: arn, Namespace: namespace, Name: name, VersionToken: aws.String("old")}); !errors.As(err, &conflict) {
 		t.Errorf("DeleteTable with another token: %v", err)
 	}
-	if _, err := client.DeleteTable(t.Context(), &s3tables.DeleteTableInput{TableBucketARN: arn, Namespace: namespace, Name: name, VersionToken: created.VersionToken}); err != nil {
+	if _, err := client.DeleteTable(t.Context(), &s3tables.DeleteTableInput{TableBucketARN: arn, Namespace: namespace, Name: name}); err != nil {
 		t.Errorf("DeleteTable: %v", err)
 	}
 	if _, err := client.GetTable(t.Context(), &s3tables.GetTableInput{TableArn: created.TableARN}); !errors.As(err, &missing) {

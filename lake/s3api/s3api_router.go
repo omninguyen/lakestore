@@ -35,6 +35,7 @@ const (
 	opGetObjectTagging        operation = "GetObjectTagging"
 	opGetTable                operation = "GetTable"
 	opGetTableBucket          operation = "GetTableBucket"
+	opGetTableLocation        operation = "GetTableMetadataLocation"
 	opHeadBucket              operation = "HeadBucket"
 	opHeadObject              operation = "HeadObject"
 	opListBuckets             operation = "ListBuckets"
@@ -46,6 +47,8 @@ const (
 	opListTableBuckets        operation = "ListTableBuckets"
 	opListTables              operation = "ListTables"
 	opPutObject               operation = "PutObject"
+	opRenameTable             operation = "RenameTable"
+	opUpdateTableLocation     operation = "UpdateTableMetadataLocation"
 	opUploadPart              operation = "UploadPart"
 	opUploadPartCopy          operation = "UploadPartCopy"
 )

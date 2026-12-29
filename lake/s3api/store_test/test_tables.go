@@ -280,6 +280,7 @@ func testTables(t *testing.T, s s3api.MetadataStore) {
 	}
 
 	refused := errors.New("refused")
+	testUpdateTable(t, s, orders, refused)
 	err := s.DeleteTable(ctx, "tables", "sales", "orders", func(table *s3api.TableMetadata) error {
 		if !reflect.DeepEqual(table, orders) {
 			t.Errorf("checked %+v", table)
@@ -313,6 +314,86 @@ func testTables(t *testing.T, s s3api.MetadataStore) {
 	if err := s.DeleteNamespace(ctx, "tables", "sales"); err != nil {
 		t.Errorf("DeleteNamespace without tables: %v", err)
 	}
+}
+
+// testUpdateTable changes tables/sales/orders and undoes that. There is the same
+// table in the namespace sales_eu.
+func testUpdateTable(t *testing.T, s s3api.MetadataStore, orders *s3api.TableMetadata, refused error) {
+	ctx := t.Context()
+	createTable(t, s, "tables", "sales", "customers", 6)
+	set := func(namespace, name string) func(*s3api.TableMetadata) error {
+		return func(table *s3api.TableMetadata) error {
+			table.Namespace, table.Name = namespace, name
+			return nil
+		}
+	}
+	for name, tt := range map[string]struct {
+		bucket, namespace, name string
+		update                  func(*s3api.TableMetadata) error
+		want                    error
+	}{
+		"refused":             {"tables", "sales", "orders", func(table *s3api.TableMetadata) error { table.VersionToken = "new"; return refused }, refused},
+		"existing table":      {"tables", "sales", "orders", set("sales", "customers"), s3api.ErrTableExists},
+		"existing, elsewhere": {"tables", "sales", "orders", set("sales_eu", "orders"), s3api.ErrTableExists},
+		"missing namespace":   {"tables", "sales", "orders", set("eu", "orders"), s3api.ErrNoSuchNamespace},
+		"missing table":       {"tables", "sales", "order", set("sales", "orders2"), s3api.ErrNoSuchTable},
+		"no namespace":        {"tables", "eu", "orders", set("sales", "orders2"), s3api.ErrNoSuchNamespace},
+		"no table bucket":     {"missing", "sales", "orders", set("sales", "orders2"), s3api.ErrNoSuchTableBucket},
+	} {
+		if err := s.UpdateTable(ctx, tt.bucket, tt.namespace, tt.name, tt.update); !errors.Is(err, tt.want) {
+			t.Errorf("UpdateTable, %s: %v, want %v", name, err, tt.want)
+		}
+		checkTable(t, s, "tables", orders)
+	}
+
+	for _, change := range []func(*s3api.TableMetadata){
+		func(table *s3api.TableMetadata) { table.MetadataLocation = "s3://a/ả.metadata.json" },
+		func(table *s3api.TableMetadata) { table.Modified, table.VersionToken = table.Modified.Add(1), "next" },
+		func(table *s3api.TableMetadata) { table.Name, table.VersionToken = "orders2", "renamed" },
+		func(table *s3api.TableMetadata) { table.Namespace = "sales_eu" },
+	} {
+		old, want := *orders, *orders
+		change(&want)
+		err := s.UpdateTable(ctx, "tables", old.Namespace, old.Name, func(table *s3api.TableMetadata) error {
+			if !reflect.DeepEqual(table, &old) {
+				t.Errorf("UpdateTable got %+v, want %+v", table, old)
+			}
+			change(table)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want.NamespaceID = "id of " + want.Namespace
+		checkTable(t, s, "tables", &want)
+		if got, err := s.GetTable(ctx, "tables", old.Namespace, old.Name); (old.Namespace != want.Namespace || old.Name != want.Name) && !errors.Is(err, s3api.ErrNoSuchTable) {
+			t.Errorf("the renamed table is still there: %v, %v", got, err)
+		}
+		*orders = want
+	}
+	if err := s.UpdateTable(ctx, "tables", "sales_eu", "orders2", set("sales", "orders")); err != nil {
+		t.Error(err)
+	}
+	orders.Namespace, orders.Name, orders.NamespaceID = "sales", "orders", "id of sales"
+	checkTable(t, s, "tables", orders)
+	if err := s.DeleteTable(ctx, "tables", "sales", "customers", nil); err != nil {
+		t.Error(err)
+	}
+
+	// None of the changes at the same time is lost.
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			for range 5 {
+				if err := s.UpdateTable(ctx, "tables", "sales", "orders", func(table *s3api.TableMetadata) error { table.MetadataLocation += "+"; return nil }); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	orders.MetadataLocation += strings.Repeat("+", 50)
+	checkTable(t, s, "tables", orders)
 }
 
 // testListTables compares lists with those of a simple search.

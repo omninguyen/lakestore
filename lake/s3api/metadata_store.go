@@ -81,6 +81,13 @@ type MetadataStore interface {
 	// namespaces and then of their names. It returns ErrNoSuchTableBucket or
 	// ErrNoSuchNamespace if there is nowhere to look for them.
 	ListTables(ctx context.Context, bucket string, query TablesQuery) ([]*TableMetadata, error)
+	// UpdateTable changes a table. update gets the table and changes it, and
+	// nothing else changes the table in the meantime. If it returns an error,
+	// UpdateTable returns that error and nothing changes. It may change the name
+	// and the namespace, but not the ID and the bucket. UpdateTable returns
+	// ErrNoSuchNamespace or ErrTableExists if the table cannot have its new name,
+	// and the errors of GetTable.
+	UpdateTable(ctx context.Context, bucket, namespace, name string, update func(table *TableMetadata) error) error
 	// DeleteTable removes a table and the bucket for its files. If check is not
 	// nil, it gets the table, and an error from it is returned instead. Other
 	// errors are those of GetTable.
@@ -330,11 +337,14 @@ type TableMetadata struct {
 	Namespace    string    `json:"-"` // set by the store, like the name
 	Name         string    `json:"-"`
 	ID           string    `json:"id"`
-	NamespaceID  string    `json:"namespaceId"`
+	NamespaceID  string    `json:"namespaceId"` // set by the store
 	Created      time.Time `json:"created"`
 	Modified     time.Time `json:"modified"`
 	VersionToken string    `json:"versionToken"` // differs after each change
 	Bucket       string    `json:"bucket"`       // for its files
+	// MetadataLocation is the file that says what is in the table, empty until
+	// the first one is written.
+	MetadataLocation string `json:"metadataLocation,omitempty"`
 }
 
 // TablesQuery selects tables in a table bucket.
@@ -436,6 +446,15 @@ func (s checkedStore) CreateTable(ctx context.Context, bucket string, table *Tab
 		return errInvalidBucketName
 	}
 	return s.MetadataStore.CreateTable(ctx, bucket, table)
+}
+
+func (s checkedStore) UpdateTable(ctx context.Context, bucket, namespace, name string, update func(table *TableMetadata) error) error {
+	return s.MetadataStore.UpdateTable(ctx, bucket, namespace, name, func(table *TableMetadata) error {
+		if err := update(table); err != nil {
+			return err
+		}
+		return checkTableNames(table.Namespace, table.Name)
+	})
 }
 
 func (s checkedStore) PutObject(ctx context.Context, bucket, key string, object *ObjectMetadata, check func(current *ObjectMetadata) error) error {
