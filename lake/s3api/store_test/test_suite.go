@@ -246,6 +246,8 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 	t.Run("DeleteBucketDuringWrites", func(t *testing.T) { testDeleteBucketDuringWrites(t, s) })
 	t.Run("GarbageOfRaces", func(t *testing.T) { testGarbageOfRaces(t, s) })
 	t.Run("TableBuckets", func(t *testing.T) { testTableBuckets(t, s) })
+	t.Run("Namespaces", func(t *testing.T) { testNamespaces(t, s) })
+	t.Run("CreateDuringDeletion", func(t *testing.T) { testCreateDuringDeletion(t, s) })
 
 	t.Run("CreateExisting", func(t *testing.T) {
 		if err := s.CreateBucket(ctx, "bkt"); !errors.Is(err, s3api.ErrBucketAlreadyOwnedByYou) {

@@ -1,6 +1,7 @@
 package leveldb
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"hash/maphash"
@@ -10,6 +11,11 @@ import (
 
 func tableBucketKey(name string) []byte {
 	return []byte("tablebucket/" + name)
+}
+
+// namespaceKey is unambiguous because no name can have a slash.
+func namespaceKey(bucket, name string) []byte {
+	return []byte("namespace/" + bucket + "/" + name)
 }
 
 // lockTables excludes other writes to a table bucket until unlock is called.
@@ -51,10 +57,13 @@ func (s *store) ListTableBuckets(_ context.Context, prefix, after string, limit 
 	return list(s, "tablebucket/", prefix, after, limit, func(bucket *s3api.TableBucketMetadata, name string) { bucket.Name = name })
 }
 
-func (s *store) DeleteTableBucket(_ context.Context, name string) error {
+func (s *store) DeleteTableBucket(ctx context.Context, name string) error {
 	defer s.lockTables(name)()
-	if err := s.checkTableBucket(name); err != nil {
+	switch namespaces, err := s.ListNamespaces(ctx, name, "", "", 1); {
+	case err != nil:
 		return err
+	case len(namespaces) > 0:
+		return s3api.ErrTableBucketNotEmpty
 	}
 	return s.db.Delete(tableBucketKey(name), durable)
 }
@@ -65,4 +74,48 @@ func (s *store) checkTableBucket(name string) error {
 		return s3api.ErrNoSuchTableBucket
 	}
 	return err
+}
+
+func (s *store) CreateNamespace(ctx context.Context, bucket string, namespace *s3api.NamespaceMetadata) error {
+	value, err := json.Marshal(namespace)
+	if err != nil {
+		return err
+	}
+	defer s.lockTables(bucket)()
+	switch _, err := s.GetNamespace(ctx, bucket, namespace.Name); err {
+	case nil:
+		return s3api.ErrNamespaceExists
+	case s3api.ErrNoSuchNamespace:
+	default:
+		return err
+	}
+	return s.db.Put(namespaceKey(bucket, namespace.Name), value, durable)
+}
+
+func (s *store) GetNamespace(_ context.Context, bucket, name string) (*s3api.NamespaceMetadata, error) {
+	namespace, err := get[s3api.NamespaceMetadata](s, namespaceKey(bucket, name))
+	if err == nil && namespace == nil {
+		err = cmp.Or(s.checkTableBucket(bucket), error(s3api.ErrNoSuchNamespace))
+	}
+	if err != nil {
+		return nil, err
+	}
+	namespace.Name = name
+	return namespace, nil
+}
+
+func (s *store) ListNamespaces(_ context.Context, bucket, prefix, after string, limit int) ([]*s3api.NamespaceMetadata, error) {
+	namespaces, err := list(s, "namespace/"+bucket+"/", prefix, after, limit, func(namespace *s3api.NamespaceMetadata, name string) { namespace.Name = name })
+	if err == nil && len(namespaces) == 0 {
+		err = s.checkTableBucket(bucket)
+	}
+	return namespaces, err
+}
+
+func (s *store) DeleteNamespace(ctx context.Context, bucket, name string) error {
+	defer s.lockTables(bucket)()
+	if _, err := s.GetNamespace(ctx, bucket, name); err != nil {
+		return err
+	}
+	return s.db.Delete(namespaceKey(bucket, name), durable)
 }
