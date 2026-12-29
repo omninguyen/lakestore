@@ -46,11 +46,12 @@ func (s credentialScope) String() string {
 	return s.date + "/" + s.region + "/" + s.service + "/" + s.terminator
 }
 
-// authenticate returns the identity that signed the request, and the signature.
+// authenticate returns the identity that signed the request for a service, and
+// the signature. The payload hash is that of a request without a presigned URL.
 //
 // It does not compare the body with the payload hash in the signature: a
 // handler that reads the body has to do that.
-func (iam *IdentityAccessManagement) authenticate(r *http.Request, now time.Time) (*Identity, *signatureV4, error) {
+func (iam *IdentityAccessManagement) authenticate(r *http.Request, service, payloadHash string, now time.Time) (*Identity, *signatureV4, error) {
 	query := r.URL.Query()
 	presigned := query.Has("X-Amz-Algorithm") || query.Has("X-Amz-Signature")
 	header := r.Header.Get("Authorization")
@@ -61,9 +62,9 @@ func (iam *IdentityAccessManagement) authenticate(r *http.Request, now time.Time
 	case presigned && header != "":
 		return nil, nil, errMultipleAuth
 	case presigned:
-		sig, err = parsePresigned(query, now)
+		sig, err = parsePresigned(query, service, now)
 	case header != "":
-		sig, err = parseAuthorization(r.Header, now)
+		sig, err = parseAuthorization(r.Header, service, payloadHash, now)
 	case query.Has("AWSAccessKeyId"): // Signature Version 2, the default of boto3
 		return nil, nil, errUnsupportedAuth
 	default:
@@ -101,7 +102,7 @@ func (iam *IdentityAccessManagement) authenticate(r *http.Request, now time.Time
 // parseAuthorization reads a signature from the request headers:
 //
 //	Authorization: AWS4-HMAC-SHA256 Credential=<access key>/<scope>, SignedHeaders=<names>, Signature=<hex>
-func parseAuthorization(h http.Header, now time.Time) (*signatureV4, error) {
+func parseAuthorization(h http.Header, service, payloadHash string, now time.Time) (*signatureV4, error) {
 	algorithm, rest, _ := strings.Cut(h.Get("Authorization"), " ")
 	if algorithm != signV4Algorithm {
 		return nil, errUnsupportedAuth
@@ -117,9 +118,9 @@ func parseAuthorization(h http.Header, now time.Time) (*signatureV4, error) {
 	sig := &signatureV4{
 		signedHeaders: strings.Split(fields["SignedHeaders"], ";"),
 		signature:     fields["Signature"],
-		payloadHash:   h.Get("X-Amz-Content-Sha256"),
+		payloadHash:   payloadHash,
 	}
-	if !sig.parseCredential(fields["Credential"]) || len(fields) != 3 || sig.signature == "" || !slices.Contains(sig.signedHeaders, "host") {
+	if !sig.parseCredential(fields["Credential"], service) || len(fields) != 3 || sig.signature == "" || !slices.Contains(sig.signedHeaders, "host") {
 		return nil, errAuthorizationHeaderMalformed
 	}
 	if sig.payloadHash == "" {
@@ -145,7 +146,7 @@ func parseAuthorization(h http.Header, now time.Time) (*signatureV4, error) {
 }
 
 // parsePresigned reads a signature from the query string of a presigned URL.
-func parsePresigned(query url.Values, now time.Time) (*signatureV4, error) {
+func parsePresigned(query url.Values, service string, now time.Time) (*signatureV4, error) {
 	if query.Get("X-Amz-Algorithm") != signV4Algorithm {
 		return nil, errUnsupportedAuth
 	}
@@ -155,7 +156,7 @@ func parsePresigned(query url.Values, now time.Time) (*signatureV4, error) {
 		// The payload is not known when the URL is signed.
 		payloadHash: unsignedPayload,
 	}
-	if !sig.parseCredential(query.Get("X-Amz-Credential")) || sig.signature == "" || !slices.Contains(sig.signedHeaders, "host") {
+	if !sig.parseCredential(query.Get("X-Amz-Credential"), service) || sig.signature == "" || !slices.Contains(sig.signedHeaders, "host") {
 		return nil, errAuthorizationQueryParameters
 	}
 	var err error
@@ -175,15 +176,15 @@ func parsePresigned(query url.Values, now time.Time) (*signatureV4, error) {
 	return sig, nil
 }
 
-// parseCredential reads "<access key>/<date>/<region>/s3/aws4_request".
-func (sig *signatureV4) parseCredential(s string) bool {
+// parseCredential reads "<access key>/<date>/<region>/<service>/aws4_request".
+func (sig *signatureV4) parseCredential(s, service string) bool {
 	parts := strings.Split(s, "/")
 	if len(parts) != 5 {
 		return false
 	}
 	sig.accessKey = parts[0]
 	sig.scope = credentialScope{date: parts[1], region: parts[2], service: parts[3], terminator: parts[4]}
-	return sig.scope.service == "s3" && sig.scope.terminator == "aws4_request"
+	return sig.scope.service == service && sig.scope.terminator == "aws4_request"
 }
 
 // compute returns the signature that the request should have.
@@ -231,9 +232,13 @@ func (sig *signatureV4) canonicalRequest(r *http.Request) string {
 		headers.WriteString(name + ":" + strings.Join(values, ",") + "\n")
 	}
 
+	path := r.URL.Path
+	if sig.scope.service != s3Service {
+		path = r.URL.EscapedPath() // all services but S3 encode it twice
+	}
 	return strings.Join([]string{
 		r.Method,
-		uriEncode(r.URL.Path, true),
+		uriEncode(path, true),
 		strings.Join(query, "&"),
 		headers.String(),
 		strings.Join(sig.signedHeaders, ";"),

@@ -45,7 +45,7 @@ func awsChunkedRequest(t *testing.T, trailer bool, body io.Reader) *s3Request {
 	r.Header.Set("x-amz-decoded-content-length", "66560")
 	r.Header.Set("x-amz-storage-class", "REDUCED_REDUNDANCY")
 	r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders="+headers+",Signature="+signature)
-	_, sig, err := testIAM(t).authenticate(r, time.Date(2013, 5, 24, 0, 0, 0, 0, time.UTC))
+	_, sig, err := testIAM(t).authenticate(r, s3Service, r.Header.Get("X-Amz-Content-Sha256"), time.Date(2013, 5, 24, 0, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatal(err)
 	}

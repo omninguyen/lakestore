@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -232,6 +233,19 @@ func TestAllRoutesAuthenticate(t *testing.T) {
 			}
 		}
 	}
+	arn := url.PathEscape(testTableBucketARN("lake"))
+	for _, method := range []string{"GET", "HEAD", "PUT", "POST", "DELETE", "OPTIONS", "PATCH"} {
+		for _, uri := range []string{"/", "/buckets", "/buckets/" + arn, "/buckets/x", "/bkt/k"} {
+			r := httptest.NewRequest(method, uri, nil)
+			r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+testAccessKey+"/"+time.Now().UTC().Format("20060102")+"/us-east-1/s3tables/aws4_request, SignedHeaders=host;x-amz-date, Signature=0")
+			r.Header.Set("X-Amz-Date", time.Now().UTC().Format(iso8601Format))
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden || w.Header().Get("X-Amzn-Errortype") != "ForbiddenException" {
+				t.Errorf("%s %s of S3 Tables with a wrong signature: status %d, %s", method, uri, w.Code, w.Body)
+			}
+		}
+	}
 	if !strings.Contains(log.String(), `identity=""`) {
 		t.Errorf("log: %s", log.String())
 	}
@@ -254,6 +268,8 @@ func TestRunNeedsAuthenticationOutsideLoopback(t *testing.T) {
 		{Options{Addr: ":0"}, "without authentication"},
 		{Options{Addr: "0.0.0.0:0", ConfigPath: config}, ""},
 		{Options{Addr: "127.0.0.1:0", ConfigPath: config + ".missing"}, "load identities"},
+		{Options{Addr: "127.0.0.1:0", AccountID: testAccountID}, ""},
+		{Options{Addr: "127.0.0.1:0", AccountID: testAccountID + "3"}, "12 digits"},
 	} {
 		tt.opts.MetadataPath = metadata
 		err := Run(stopped, slog.New(slog.DiscardHandler), tt.opts)
