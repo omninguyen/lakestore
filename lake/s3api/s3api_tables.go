@@ -55,6 +55,10 @@ func (s3a *S3ApiServer) addTablesRoutes(router *mux.Router) {
 		{http.MethodGet, "/buckets", opListTableBuckets, s3a.ListTableBucketsHandler},
 		{http.MethodGet, "/buckets/{tableBucketARN}", opGetTableBucket, s3a.GetTableBucketHandler},
 		{http.MethodDelete, "/buckets/{tableBucketARN}", opDeleteTableBucket, s3a.DeleteTableBucketHandler},
+		{http.MethodPut, "/namespaces/{tableBucketARN}", opCreateNamespace, s3a.CreateNamespaceHandler},
+		{http.MethodGet, "/namespaces/{tableBucketARN}", opListNamespaces, s3a.ListNamespacesHandler},
+		{http.MethodGet, "/namespaces/{tableBucketARN}/{namespace}", opGetNamespace, s3a.GetNamespaceHandler},
+		{http.MethodDelete, "/namespaces/{tableBucketARN}/{namespace}", opDeleteNamespace, s3a.DeleteNamespaceHandler},
 	} {
 		router.Methods(route.method).Path(route.path).Handler(s3a.handleTables(route.op, route.handler))
 	}
@@ -130,6 +134,9 @@ func (r *s3Request) pathValue(name string) string {
 var (
 	ErrTableBucketExists    = conflict("The bucket that you tried to create already exists, and you own it.")
 	ErrNoSuchTableBucket    = notFound("The specified bucket does not exist.")
+	ErrTableBucketNotEmpty  = conflict("The bucket that you tried to delete is not empty.")
+	ErrNamespaceExists      = conflict("A namespace with an identical name already exists in the bucket.")
+	ErrNoSuchNamespace      = notFound("The specified namespace does not exist.")
 	errTablesNotImplemented = &s3Error{"NotImplementedException", "This operation of S3 Tables is not implemented.", http.StatusNotImplemented}
 )
 

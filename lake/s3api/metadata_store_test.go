@@ -26,6 +26,7 @@ type memoryStore struct {
 	added   int                         // to garbage, ever
 
 	tableBuckets map[string]*TableBucketMetadata
+	namespaces   map[string]map[string]*NamespaceMetadata // by table bucket and name
 }
 
 type memoryUpload struct {
@@ -34,7 +35,7 @@ type memoryUpload struct {
 }
 
 func newMemoryStore() *memoryStore {
-	return &memoryStore{buckets: map[string]map[string]*ObjectMetadata{}, created: map[string]time.Time{}, uploads: map[[3]string]*memoryUpload{}, garbage: map[string]*Garbage{}, tableBuckets: map[string]*TableBucketMetadata{}}
+	return &memoryStore{buckets: map[string]map[string]*ObjectMetadata{}, created: map[string]time.Time{}, uploads: map[[3]string]*memoryUpload{}, garbage: map[string]*Garbage{}, tableBuckets: map[string]*TableBucketMetadata{}, namespaces: map[string]map[string]*NamespaceMetadata{}}
 }
 
 func (s *memoryStore) CreateBucket(_ context.Context, bucket string) error {
@@ -95,6 +96,7 @@ func (s *memoryStore) CreateTableBucket(_ context.Context, bucket *TableBucketMe
 		return ErrTableBucketExists
 	}
 	s.tableBuckets[bucket.Name] = bucket
+	s.namespaces[bucket.Name] = make(map[string]*NamespaceMetadata)
 	return nil
 }
 
@@ -119,7 +121,59 @@ func (s *memoryStore) DeleteTableBucket(_ context.Context, name string) error {
 	if s.tableBuckets[name] == nil {
 		return ErrNoSuchTableBucket
 	}
+	if len(s.namespaces[name]) > 0 {
+		return ErrTableBucketNotEmpty
+	}
 	delete(s.tableBuckets, name)
+	delete(s.namespaces, name)
+	return nil
+}
+
+func (s *memoryStore) CreateNamespace(_ context.Context, bucket string, namespace *NamespaceMetadata) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tableBuckets[bucket] == nil {
+		return ErrNoSuchTableBucket
+	}
+	if s.namespaces[bucket][namespace.Name] != nil {
+		return ErrNamespaceExists
+	}
+	s.namespaces[bucket][namespace.Name] = namespace
+	return nil
+}
+
+func (s *memoryStore) GetNamespace(_ context.Context, bucket, name string) (*NamespaceMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.namespace(bucket, name)
+}
+
+func (s *memoryStore) namespace(bucket, name string) (*NamespaceMetadata, error) {
+	if s.tableBuckets[bucket] == nil {
+		return nil, ErrNoSuchTableBucket
+	}
+	if s.namespaces[bucket][name] == nil {
+		return nil, ErrNoSuchNamespace
+	}
+	return s.namespaces[bucket][name], nil
+}
+
+func (s *memoryStore) ListNamespaces(_ context.Context, bucket, prefix, after string, limit int) ([]*NamespaceMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tableBuckets[bucket] == nil {
+		return nil, ErrNoSuchTableBucket
+	}
+	return listMap(s.namespaces[bucket], prefix, after, limit), nil
+}
+
+func (s *memoryStore) DeleteNamespace(_ context.Context, bucket, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.namespace(bucket, name); err != nil {
+		return err
+	}
+	delete(s.namespaces[bucket], name)
 	return nil
 }
 
