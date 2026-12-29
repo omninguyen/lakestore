@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/json"
 	"strings"
@@ -65,6 +66,7 @@ type tableDescription struct {
 	tableSummary
 	CreatedBy         string `json:"createdBy"`
 	Format            string `json:"format"`
+	MetadataLocation  string `json:"metadataLocation,omitempty"`
 	ModifiedBy        string `json:"modifiedBy"`
 	OwnerAccountID    string `json:"ownerAccountId"`
 	VersionToken      string `json:"versionToken"`
@@ -139,6 +141,7 @@ func (s3a *S3ApiServer) GetTableHandler(r *s3Request) (any, error) {
 		tableSummary:      s3a.tableSummary(bucket, table),
 		CreatedBy:         s3a.accountID,
 		Format:            tableFormat,
+		MetadataLocation:  table.MetadataLocation,
 		ModifiedBy:        s3a.accountID,
 		OwnerAccountID:    s3a.accountID,
 		VersionToken:      table.VersionToken,
@@ -196,11 +199,132 @@ func (s3a *S3ApiServer) DeleteTableHandler(r *s3Request) (any, error) {
 	}
 	token := r.URL.Query().Get("versionToken")
 	return nil, s3a.metadata.DeleteTable(r.Context(), bucket, namespace, name, func(table *TableMetadata) error {
-		if token != "" && token != table.VersionToken {
-			return errVersionToken
+		return table.checkVersion(token)
+	})
+}
+
+// RenameTableHandler serves RenameTable, which can also move a table to another
+// namespace. Its files stay where they are.
+//
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_s3Buckets_RenameTable.html
+func (s3a *S3ApiServer) RenameTableHandler(r *s3Request) (any, error) {
+	bucket, namespace, name, err := s3a.tableInPath(r)
+	if err != nil {
+		return nil, err
+	}
+	var request struct {
+		NewName          string `json:"newName"`
+		NewNamespaceName string `json:"newNamespaceName"`
+		VersionToken     string `json:"versionToken"`
+	}
+	if err := r.parseBody(&request); err != nil {
+		return nil, err
+	}
+	if request.NewName == "" && request.NewNamespaceName == "" {
+		return nil, badRequest("newName or newNamespaceName must be specified.")
+	}
+	newNamespace, newName := cmp.Or(request.NewNamespaceName, namespace), cmp.Or(request.NewName, name)
+	if err := checkTableNames(newNamespace, newName); err != nil {
+		return nil, err
+	}
+	return nil, s3a.metadata.UpdateTable(r.Context(), bucket, namespace, name, func(table *TableMetadata) error {
+		if err := table.checkVersion(request.VersionToken); err != nil {
+			return err
 		}
+		if newNamespace == namespace && newName == name {
+			return ErrTableExists
+		}
+		table.Namespace, table.Name = newNamespace, newName
+		table.changed()
 		return nil
 	})
+}
+
+// GetTableMetadataLocationHandler serves GetTableMetadataLocation.
+//
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_s3Buckets_GetTableMetadataLocation.html
+func (s3a *S3ApiServer) GetTableMetadataLocationHandler(r *s3Request) (any, error) {
+	bucket, namespace, name, err := s3a.tableInPath(r)
+	if err != nil {
+		return nil, err
+	}
+	table, err := s3a.metadata.GetTable(r.Context(), bucket, namespace, name)
+	if err != nil {
+		return nil, err
+	}
+	return struct {
+		MetadataLocation  string `json:"metadataLocation,omitempty"`
+		VersionToken      string `json:"versionToken"`
+		WarehouseLocation string `json:"warehouseLocation"`
+	}{table.MetadataLocation, table.VersionToken, table.warehouseLocation()}, nil
+}
+
+// UpdateTableMetadataLocationHandler serves UpdateTableMetadataLocation, by which
+// writers commit what they did to a table. Of those that began with the same
+// version of it, only one succeeds.
+//
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_s3Buckets_UpdateTableMetadataLocation.html
+func (s3a *S3ApiServer) UpdateTableMetadataLocationHandler(r *s3Request) (any, error) {
+	bucket, namespace, name, err := s3a.tableInPath(r)
+	if err != nil {
+		return nil, err
+	}
+	var request struct {
+		MetadataLocation string `json:"metadataLocation"`
+		VersionToken     string `json:"versionToken"`
+	}
+	if err := r.parseBody(&request); err != nil {
+		return nil, err
+	}
+	if request.MetadataLocation == "" || request.VersionToken == "" {
+		return nil, badRequest("metadataLocation and versionToken must be specified.")
+	}
+	var updated TableMetadata
+	err = s3a.metadata.UpdateTable(r.Context(), bucket, namespace, name, func(table *TableMetadata) error {
+		if err := table.checkVersion(request.VersionToken); err != nil {
+			return err
+		}
+		if !table.isMetadataLocation(request.MetadataLocation) {
+			return badRequest("The metadata location must begin with the warehouse location of the table, and end with .metadata.json or .metadata.json.gz.")
+		}
+		table.MetadataLocation = request.MetadataLocation
+		table.changed()
+		updated = *table
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return struct {
+		MetadataLocation string    `json:"metadataLocation"`
+		Name             string    `json:"name"`
+		Namespace        [1]string `json:"namespace"`
+		TableARN         string    `json:"tableARN"`
+		VersionToken     string    `json:"versionToken"`
+	}{updated.MetadataLocation, name, [1]string{namespace}, s3a.tableARN(bucket, updated.ID), updated.VersionToken}, nil
+}
+
+// checkVersion returns an error if a request is for another version of a table.
+// The token is empty if it is for any.
+func (t *TableMetadata) checkVersion(token string) error {
+	if token != "" && token != t.VersionToken {
+		return errVersionToken
+	}
+	return nil
+}
+
+// changed makes a new version of a table.
+func (t *TableMetadata) changed() {
+	t.VersionToken = newVersionToken()
+	t.Modified = time.Now().UTC()
+}
+
+const maxMetadataLocation = 2048
+
+func (t *TableMetadata) isMetadataLocation(location string) bool {
+	key, ok := strings.CutPrefix(location, t.warehouseLocation()+"/")
+	return ok && len(location) <= maxMetadataLocation &&
+		(strings.HasSuffix(key, ".metadata.json") || strings.HasSuffix(key, ".metadata.json.gz"))
 }
 
 // tableInPath returns the names of the table bucket, the namespace and the table

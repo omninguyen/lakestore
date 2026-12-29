@@ -252,6 +252,33 @@ func (s *memoryStore) ListTables(_ context.Context, bucket string, query TablesQ
 	return list, nil
 }
 
+func (s *memoryStore) UpdateTable(_ context.Context, bucket, namespace, name string, update func(*TableMetadata) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	table, err := s.table(bucket, namespace, name)
+	if err != nil {
+		return err
+	}
+	changed := *table
+	if err := update(&changed); err != nil {
+		return err
+	}
+	from, to := [3]string{bucket, namespace, name}, [3]string{bucket, changed.Namespace, changed.Name}
+	if from != to {
+		target, err := s.namespace(bucket, changed.Namespace)
+		if err != nil {
+			return err
+		}
+		if s.tables[to] != nil {
+			return ErrTableExists
+		}
+		changed.NamespaceID = target.ID
+		delete(s.tables, from)
+	}
+	s.tables[to] = &changed
+	return nil
+}
+
 func (s *memoryStore) DeleteTable(_ context.Context, bucket, namespace, name string, check func(*TableMetadata) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -637,6 +664,19 @@ func TestOpenedStoreRejectsInvalidMetadata(t *testing.T) {
 	for _, tt := range []struct{ name, bucket string }{{"orders", "orders"}, {"orders", "A--table-s3"}, {"orders/a", "a--table-s3"}} {
 		if err := s.CreateTable(ctx, "lake", &TableMetadata{Namespace: "sales", Name: tt.name, Bucket: tt.bucket}); err == nil {
 			t.Errorf("CreateTable accepted %+v", tt)
+		}
+	}
+	if err := s.CreateTable(ctx, "lake", &TableMetadata{Namespace: "sales", Name: "orders", Bucket: "a--table-s3"}); err != nil {
+		t.Fatal(err)
+	}
+	for name, ok := range map[string]bool{"orders2": true, "orders/a": false} {
+		if err := s.UpdateTable(ctx, "lake", "sales", "orders", func(table *TableMetadata) error { table.Name = name; return nil }); (err == nil) != ok {
+			t.Errorf("UpdateTable to %s: %v", name, err)
+		}
+		if ok {
+			if err := s.UpdateTable(ctx, "lake", "sales", name, func(table *TableMetadata) error { table.Name = "orders"; return nil }); err != nil {
+				t.Error(err)
+			}
 		}
 	}
 	for size, ok := range map[int64]bool{2: false, 3: true} {

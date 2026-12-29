@@ -151,18 +151,9 @@ func (s *store) DeleteNamespace(ctx context.Context, bucket, name string) error 
 
 func (s *store) CreateTable(ctx context.Context, bucket string, table *s3api.TableMetadata) error {
 	defer s.lockTables(bucket)()
-	switch _, err := s.GetTable(ctx, bucket, table.Namespace, table.Name); err {
-	case nil:
-		return s3api.ErrTableExists
-	case s3api.ErrNoSuchTable:
-	default:
+	if err := s.checkNewTable(ctx, bucket, table); err != nil {
 		return err
 	}
-	namespace, err := s.GetNamespace(ctx, bucket, table.Namespace)
-	if err != nil {
-		return err
-	}
-	table.NamespaceID = namespace.ID
 	batch := new(leveldb.Batch)
 	if err := put(batch, tableKey(bucket, table.Namespace, table.Name), table); err != nil {
 		return err
@@ -246,6 +237,49 @@ func (s *store) ListTables(ctx context.Context, bucket string, query s3api.Table
 		return nil, err
 	}
 	return nil, s.checkTableBucket(bucket)
+}
+
+func (s *store) UpdateTable(ctx context.Context, bucket, namespace, name string, update func(table *s3api.TableMetadata) error) error {
+	defer s.lockTables(bucket)()
+	table, err := s.GetTable(ctx, bucket, namespace, name)
+	if err != nil {
+		return err
+	}
+	if err := update(table); err != nil {
+		return err
+	}
+	batch := new(leveldb.Batch)
+	if renamed := (tableName{table.Namespace, table.Name}); renamed != (tableName{namespace, name}) {
+		if err := s.checkNewTable(ctx, bucket, table); err != nil {
+			return err
+		}
+		batch.Delete(tableKey(bucket, namespace, name))
+		if err := put(batch, tableIDKey(bucket, table.ID), renamed); err != nil {
+			return err
+		}
+	}
+	if err := put(batch, tableKey(bucket, table.Namespace, table.Name), table); err != nil {
+		return err
+	}
+	return s.db.Write(batch, durable)
+}
+
+// checkNewTable returns an error if there cannot be a new table with the name of
+// this one. Else it sets NamespaceID.
+func (s *store) checkNewTable(ctx context.Context, bucket string, table *s3api.TableMetadata) error {
+	switch _, err := s.GetTable(ctx, bucket, table.Namespace, table.Name); err {
+	case nil:
+		return s3api.ErrTableExists
+	case s3api.ErrNoSuchTable:
+	default:
+		return err
+	}
+	namespace, err := s.GetNamespace(ctx, bucket, table.Namespace)
+	if err != nil {
+		return err
+	}
+	table.NamespaceID = namespace.ID
+	return nil
 }
 
 func (s *store) DeleteTable(ctx context.Context, bucket, namespace, name string, check func(table *s3api.TableMetadata) error) error {
