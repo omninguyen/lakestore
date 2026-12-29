@@ -63,6 +63,9 @@ func (s3a *S3ApiServer) addTablesRoutes(router *mux.Router) {
 		{http.MethodGet, "/tables/{tableBucketARN}", opListTables, s3a.ListTablesHandler},
 		{http.MethodGet, "/get-table", opGetTable, s3a.GetTableHandler},
 		{http.MethodDelete, "/tables/{tableBucketARN}/{namespace}/{name}", opDeleteTable, s3a.DeleteTableHandler},
+		{http.MethodPut, "/tables/{tableBucketARN}/{namespace}/{name}/rename", opRenameTable, s3a.RenameTableHandler},
+		{http.MethodGet, "/tables/{tableBucketARN}/{namespace}/{name}/metadata-location", opGetTableLocation, s3a.GetTableMetadataLocationHandler},
+		{http.MethodPut, "/tables/{tableBucketARN}/{namespace}/{name}/metadata-location", opUpdateTableLocation, s3a.UpdateTableMetadataLocationHandler},
 	} {
 		router.Methods(route.method).Path(route.path).Handler(s3a.handleTables(route.op, route.handler))
 	}
