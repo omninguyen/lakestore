@@ -35,6 +35,7 @@ var storedHeaders = []string{
 // wrong to ignore, such as encryption or a copy of another object.
 var knownPutHeaders = []string{
 	"X-Amz-Acl",
+	"X-Amz-Api-Version", // from clients in C++, for the only version there is
 	"X-Amz-Content-Sha256",
 	"X-Amz-Date",
 	"X-Amz-Decoded-Content-Length",
