@@ -45,6 +45,7 @@ var (
 	errKeyTooLong                    = &s3Error{"KeyTooLongError", "Your key is too long.", http.StatusBadRequest}
 	errMalformedXML                  = &s3Error{"MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema.", http.StatusBadRequest}
 	errMetadataTooLarge              = &s3Error{"MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size.", http.StatusBadRequest}
+	errMethodNotAllowed              = &s3Error{"MethodNotAllowed", "The specified method is not allowed against this resource.", http.StatusMethodNotAllowed}
 	errMissingChecksum               = &s3Error{"InvalidRequest", "Missing required header for this request: Content-MD5 OR x-amz-checksum-*", http.StatusBadRequest}
 	errMissingContentLength          = &s3Error{"MissingContentLength", "You must provide the Content-Length HTTP header.", http.StatusLengthRequired}
 	errMissingRequestBody            = &s3Error{"MissingRequestBodyError", "Request body is empty.", http.StatusBadRequest}

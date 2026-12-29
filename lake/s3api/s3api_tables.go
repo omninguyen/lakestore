@@ -59,6 +59,10 @@ func (s3a *S3ApiServer) addTablesRoutes(router *mux.Router) {
 		{http.MethodGet, "/namespaces/{tableBucketARN}", opListNamespaces, s3a.ListNamespacesHandler},
 		{http.MethodGet, "/namespaces/{tableBucketARN}/{namespace}", opGetNamespace, s3a.GetNamespaceHandler},
 		{http.MethodDelete, "/namespaces/{tableBucketARN}/{namespace}", opDeleteNamespace, s3a.DeleteNamespaceHandler},
+		{http.MethodPut, "/tables/{tableBucketARN}/{namespace}", opCreateTable, s3a.CreateTableHandler},
+		{http.MethodGet, "/tables/{tableBucketARN}", opListTables, s3a.ListTablesHandler},
+		{http.MethodGet, "/get-table", opGetTable, s3a.GetTableHandler},
+		{http.MethodDelete, "/tables/{tableBucketARN}/{namespace}/{name}", opDeleteTable, s3a.DeleteTableHandler},
 	} {
 		router.Methods(route.method).Path(route.path).Handler(s3a.handleTables(route.op, route.handler))
 	}
@@ -137,6 +141,10 @@ var (
 	ErrTableBucketNotEmpty  = conflict("The bucket that you tried to delete is not empty.")
 	ErrNamespaceExists      = conflict("A namespace with an identical name already exists in the bucket.")
 	ErrNoSuchNamespace      = notFound("The specified namespace does not exist.")
+	ErrNamespaceNotEmpty    = conflict("The specified namespace is not empty.")
+	ErrTableExists          = conflict("A table with an identical name already exists in the namespace.")
+	ErrNoSuchTable          = notFound("The specified table does not exist.")
+	errVersionToken         = conflict("Provided version token does not match the table version token.")
 	errTablesNotImplemented = &s3Error{"NotImplementedException", "This operation of S3 Tables is not implemented.", http.StatusNotImplemented}
 )
 
@@ -187,6 +195,7 @@ const defaultAccountID = "000000000000"
 
 var (
 	accountIDFormat      = regexp.MustCompile(`^[0-9]{12}$`)
+	tableARNFormat       = regexp.MustCompile(`^(.*)/table/([a-zA-Z0-9_-]{1,255})$`)
 	tableBucketARNFormat = regexp.MustCompile(`^arn:aws[-a-z0-9]*:[a-z0-9]+:[-a-z0-9]*:[0-9]{12}:bucket/[a-z0-9_-]{3,63}$`)
 )
 
@@ -204,6 +213,21 @@ func (s3a *S3ApiServer) parseTableBucketARN(arn string) (name string, err error)
 		return "", ErrNoSuchTableBucket
 	}
 	return name, nil
+}
+
+func (s3a *S3ApiServer) tableARN(bucket, id string) string {
+	return s3a.tableBucketARN(bucket) + "/table/" + id
+}
+
+// parseTableARN returns the name of the table bucket and the ID of the table with
+// this ARN.
+func (s3a *S3ApiServer) parseTableARN(arn string) (bucket, id string, err error) {
+	parts := tableARNFormat.FindStringSubmatch(arn)
+	if parts == nil {
+		return "", "", badRequest("The specified table ARN is not valid.")
+	}
+	bucket, err = s3a.parseTableBucketARN(parts[1])
+	return bucket, parts[2], err
 }
 
 // newUUID returns a random UUID.

@@ -55,8 +55,8 @@ func (s *store) ListObjects(_ context.Context, bucket string, query s3api.ListQu
 	if err := iter.Error(); err != nil {
 		return nil, err
 	}
-	if len(list) == 0 {
-		return nil, s.checkBucket(bucket)
+	if err := s.checkBucketOf(bucket, len(list) > 0); err != nil {
+		return nil, err
 	}
 	return list, nil
 }
@@ -93,8 +93,8 @@ func (s *store) ListUploads(_ context.Context, bucket string, query s3api.ListQu
 	if err := iter.Error(); err != nil {
 		return nil, err
 	}
-	if len(list) == 0 {
-		return nil, s.checkBucket(bucket)
+	if err := s.checkBucketOf(bucket, len(list) > 0); err != nil {
+		return nil, err
 	}
 	return list, nil
 }

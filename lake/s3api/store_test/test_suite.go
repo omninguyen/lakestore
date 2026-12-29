@@ -247,6 +247,10 @@ func TestMetadataStore(t *testing.T, open func(t *testing.T) s3api.MetadataStore
 	t.Run("GarbageOfRaces", func(t *testing.T) { testGarbageOfRaces(t, s) })
 	t.Run("TableBuckets", func(t *testing.T) { testTableBuckets(t, s) })
 	t.Run("Namespaces", func(t *testing.T) { testNamespaces(t, s) })
+	t.Run("Tables", func(t *testing.T) { testTables(t, s) })
+	t.Run("ListTables", func(t *testing.T) { testListTables(t, s) })
+	t.Run("TableStorage", func(t *testing.T) { testTableStorage(t, s) })
+	t.Run("DeleteTableDuringWrites", func(t *testing.T) { testDeleteTableDuringWrites(t, s) })
 	t.Run("CreateDuringDeletion", func(t *testing.T) { testCreateDuringDeletion(t, s) })
 
 	t.Run("CreateExisting", func(t *testing.T) {
